@@ -1,87 +1,227 @@
-# DreamMem：本地长期记忆系统
+# DreamMem
 
-DreamMem 是一个**本地优先、文件存储、可审查 Dreaming** 的 Agent 长期记忆系统。它实现了原始会话、证据笔记、主题 wiki、注入索引四层结构，并提供检索、候选整理、差异审查、版本快照和回滚。
+**本地优先、可审查、可回滚的 Agent 长期记忆引擎。**
 
-本项目受 Anthropic [《The components of agent memory》](https://www.anthropic.com/research/components-of-agent-memory)启发，是独立实现，与 Anthropic 无隶属关系，也不是 Claude Code 内部代码的复刻。
+DreamMem 把原始会话、长期记忆和上下文注入分开管理：Agent 可以跨会话记住信息，人始终能查看它记住了什么、依据是什么，以及如何撤销。
 
-[English README](README.md) · [DSH 插件](plugins/dsh/README.md) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+[![Tests](https://github.com/nanami7777777/dreammem/actions/workflows/test.yml/badge.svg)](https://github.com/nanami7777777/dreammem/actions/workflows/test.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**DeepSeek Harness 接入：** 原生 [DSH 插件](plugins/dsh/README.md)提供记忆工具、有界上下文注入、会话幂等回写和候选 Dreaming；应用与回滚仍由人工 CLI 控制。
+[English](README.md) · [核心特点](#核心特点) · [架构设计](#架构设计) · [快速开始](#快速开始) · [DSH 插件](plugins/dsh/README.md) · [贡献指南](CONTRIBUTING.md)
 
-## 核心原则
+> 本项目受 Anthropic [《The components of agent memory》](https://www.anthropic.com/research/components-of-agent-memory)启发，是独立实现，与 Anthropic 无隶属关系，也不是 Claude Code 内部代码的复刻。
 
-```text
-只追加的原始会话 ─┐
-                  ├─> 整理器 ─> 候选区 ─> diff ─> 应用或丢弃
-现有记忆笔记 ─────┘                            │
-                                               └─> 版本快照与回滚
+## 核心特点
+
+- **可审查的 Dreaming**：整理结果先进入 `staging/`，经过 `diff` 后由人执行 `apply` 或 `discard`；模型不能静默改写正式记忆。
+- **证据可追溯**：模型生成的新笔记必须引用真实的 `session-id:event-id`。原始事件、记忆笔记和主题知识之间可以逐层回溯。
+- **四层记忆结构**：原始会话、证据笔记、主题 wiki、启动索引各自承担不同职责，不再把所有历史塞进一个不断膨胀的 `MEMORY.md`。
+- **可恢复的版本历史**：每次正式变更都有完整快照；回滚会生成一个新版本，而不是删除历史。过期候选会被拒绝应用。
+- **有界上下文与按需召回**：`MEMORY.md` 最多 200 行、25 KiB；完整内容通过 SQLite FTS5 检索，无 FTS5 或中文分词不足时使用子串匹配兜底。
+- **本地、可移植、模型无关**：只使用 Markdown、JSONL 和 SQLite，Python 核心零运行时第三方依赖；支持确定性整理、本地 Ollama 和任意外部模型适配器。
+- **防篡改审计与显式边界**：原始 JSONL 事件带 SHA-256 哈希链，`doctor` 检查哈希、证据、元数据和索引上限；证据与事实真实性始终分开处理。
+
+## 架构设计
+
+### 端到端流程
+
+DreamMem 将「记录证据」「整理记忆」「审查变更」「注入上下文」拆成四条可独立检查的路径：
+
+```mermaid
+flowchart LR
+    Host["Agent / CLI / DSH 插件"]
+    Raw[("transcripts/<br/>原始事件 + 哈希链")]
+    Consolidator["整理器<br/>Heuristic · Ollama · Command"]
+    Staging["staging/<br/>候选记忆"]
+    Review{"人工审查<br/>diff"}
+    Live[("memory/<br/>notes + wiki")]
+    Versions[("versions/<br/>完整快照")]
+    Index["MEMORY.md<br/>有界启动索引"]
+    Search["SQLite FTS5<br/>子串匹配兜底"]
+    Context["Agent 上下文"]
+    Rejected["候选不生效<br/>正式记忆不变"]
+
+    Host -->|"记录事件"| Raw
+    Raw --> Consolidator
+    Live -->|"现有记忆"| Consolidator
+    Consolidator --> Staging --> Review
+    Review -->|"apply：检查基准版本"| Live
+    Review -->|"discard"| Rejected
+    Live -->|"每次正式变更"| Versions
+    Versions -->|"回滚为新版本"| Live
+    Live --> Index -->|"启动注入"| Context
+    Live --> Search -->|"按需召回"| Context
 ```
 
-- **正式记忆不被 Dreaming 直接修改**：先写入 `staging/`，明确执行 `apply` 后才生效。
-- **新模型记忆必须提供证据**：引用真实存在的 `session-id:event-id`，否则整个候选失败。
-- **旧记忆不静默删除**：错误或过时的内容标记为 `superseded`，仍可审计。
-- **回滚不抹掉历史**：恢复旧快照时生成一个新版本。
-- **注入上下文有硬上限**：`MEMORY.md` 最多 200 行、25 KiB，完整内容通过检索按需加载。
-- **完全本地、零运行时依赖**：Markdown + JSONL + SQLite，不强绑模型厂商或向量数据库。
+关键不变量：
 
-## 安装
+1. 原始会话只追加，整理器不会修改原始证据。
+2. 整理器只能写候选区；模型输出不能直接写入正式记忆。
+3. 新模型笔记必须通过证据校验，工具输出不能靠文本前缀自行提升为长期记忆。
+4. `apply` 检查候选的基准版本，避免覆盖审查期间产生的新变更。
+5. 启动注入只包含有界索引；完整记忆按需召回，并作为不受信任上下文处理。
 
-需要 Python 3.11 或更新版本。
+### 四层记忆
+
+| 层级 | 存储位置 | 职责 |
+| --- | --- | --- |
+| 原始证据 | `transcripts/<session-id>.jsonl` | 保存用户、助手、系统和工具事件，提供可审计的来源记录 |
+| 记忆笔记 | `memory/notes/<topic>/<note-id>.md` | 保存事实、偏好、决策、规则、失败和参考资料，并记录状态与证据 |
+| 主题知识 | `memory/wiki/<topic>.md` | 按主题组织笔记和来源链接，形成可阅读的长期知识 |
+| 注入索引 | `memory/MEMORY.md` | 提供每次启动加载的小型导航，而不是完整记忆副本 |
+
+SQLite 只承担检索索引职责，不替代上述可审计文件。笔记采用 JSON-valued YAML front matter，既是可读的 Markdown，也无需引入 YAML 依赖即可解析。
+
+### 模块划分
+
+| 模块 | 职责 |
+| --- | --- |
+| [`src/dreammem/models.py`](src/dreammem/models.py) | 笔记、候选和召回结果的数据模型与序列化 |
+| [`src/dreammem/store.py`](src/dreammem/store.py) | 原始事件、候选隔离、证据校验、版本、应用和回滚 |
+| [`src/dreammem/consolidate.py`](src/dreammem/consolidate.py) | Heuristic、Ollama 和外部命令整理器 |
+| [`src/dreammem/index.py`](src/dreammem/index.py) | 有界 `MEMORY.md`、FTS5 索引与子串召回 |
+| [`src/dreammem/cli.py`](src/dreammem/cli.py) | 面向人和宿主集成的命令行接口 |
+| [`plugins/dsh/`](plugins/dsh/) | DSH 工具注册、上下文注入和会话幂等回写 |
+
+## 快速开始
+
+需要 Python 3.11 或更新版本，无运行时第三方依赖。
+
+### 安装
 
 ```bash
+git clone https://github.com/nanami7777777/dreammem.git
 cd dreammem
 python3 -m pip install -e .
 dreammem init
 ```
 
-不安装也可以：
+不安装也可以运行：
 
 ```bash
 PYTHONPATH=src python3 -m dreammem --root .dreammem init
 ```
 
-默认存储目录是当前目录下的 `.dreammem`，可以通过 `--root` 或 `DREAMMEM_HOME` 修改。
+默认存储目录是当前目录下的 `.dreammem`，可通过 `--root` 或 `DREAMMEM_HOME` 修改。
 
-## 完整流程
+### 跑通一次完整记忆流转
 
 ```bash
-# 记录原始事件；--remember 显式标记为候选记忆
+# 1. 保存原始事件；--remember 显式标记为候选记忆
 dreammem log "项目测试统一使用 pytest。" \
   --session demo --role user --remember --topic testing --kind rule
 
-# 工具输出作为证据保存，但工具不能靠文本前缀自行写入长期记忆
+# 2. 工具输出作为证据保存，但不能自行提升为长期记忆
 dreammem log "pytest tests -q 通过。" \
   --session demo --role tool --tool-name bash
 
-# 默认离线整理器：提取显式标记、去重、生成主题 wiki
+# 3. 生成候选；此时正式记忆尚未改变
 dreammem dream --provider heuristic --session demo
 
-# 检查候选差异，再决定应用或丢弃
+# 4. 审查差异，再决定应用或丢弃
 dreammem diff <dream-id>
 dreammem apply <dream-id>
 # dreammem discard <dream-id>
 
-# 检索与完整性检查
+# 5. 按需检索完整记忆
 dreammem recall "pytest" --show
+
+# 6. 检查哈希、证据、元数据和索引上限
 dreammem doctor
 ```
 
-安装后可运行 `sh examples/demo.sh /tmp/dreammem-demo` 查看示例。
-
-脚本中可使用纯 JSON 输出：
+安装后可运行 `sh examples/demo.sh /tmp/dreammem-demo` 查看完整示例。脚本需要机器可读输出时：
 
 ```bash
 job="$(dreammem dream --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+dreammem diff "$job"
 ```
 
-## 直接写记忆
+## 接入 DeepSeek Harness
+
+原生 [DSH 插件](plugins/dsh/README.md)提供：
+
+- `dreammem_recall`、`dreammem_remember`、`dreammem_dream` 三个工具；
+- 通过 `agent/pre-step` 注入有界索引和相关记忆；
+- 会话进入 `idle` 时回写用户、助手和工具事件，并通过外部事件 ID 避免重复写入；
+- 仅允许 Agent 生成、查看或丢弃 Dream 候选，应用和回滚仍由人工 CLI 控制。
+
+```bash
+dsh plugin --profile web add "github:nanami7777777/dreammem#path:/plugins/dsh"
+```
+
+完整配置、本地开发安装和验收范围见 [DSH 插件文档](plugins/dsh/README.md)。当前已通过真实 DSH 包、模拟生命周期和真实 DreamMem CLI 的集成测试；Web/Desktop UI 真机验收尚未完成。
+
+## 整理器
+
+| Provider | 适用场景 | 行为边界 |
+| --- | --- | --- |
+| `heuristic` | 默认、离线、可重复的整理 | 只提取显式标记，不做语义理解 |
+| `ollama` | 使用本地模型进行语义整理 | 模型输出仍需证据校验和人工审查 |
+| `command` | 接入任意模型、Agent 或自定义管线 | 通过 stdin/stdout JSON 协议交换数据 |
+
+### Heuristic：确定性的离线整理
+
+默认整理器只负责：
+
+- 提取 `--remember` 标记的事件；
+- 识别用户或系统事件中的 `/remember`、`记住：` 前缀；
+- 对规范化后的相同内容去重，并将被替代条目标记为 `superseded`；
+- 生成带来源链接的主题 wiki。
+
+工具事件即使包含“记住：”也不会被自动提取，以降低提示注入风险。它不声称能够智能纠错或进行语义去重。
+
+### Ollama：本地模型语义整理
+
+```bash
+dreammem dream --provider ollama --model <本地模型> \
+  --session demo --instructions "优先保留经过验证的项目规则，标记过期命令。"
+```
+
+默认连接 `http://127.0.0.1:11434`，可用 `--url` 修改。无效 JSON、不安全路径、伪造证据和无证据的新笔记都会导致任务失败，正式记忆保持不变。
+
+### External Command：接入任意模型或 Agent
+
+```bash
+dreammem dream --provider command \
+  --command "python3 examples/command_dreamer.py"
+```
+
+适配器从 stdin 接收包含 `system_prompt`、`instructions`、`notes`、`transcripts` 的 JSON，并向 stdout 返回 `upserts` 和 `wiki`。
+
+<details>
+<summary>查看外部命令返回格式</summary>
+
+```json
+{
+  "upserts": [
+    {
+      "kind": "rule",
+      "topic": "testing",
+      "status": "confirmed",
+      "content": "Run tests with pytest.",
+      "session_ids": ["demo"],
+      "evidence": ["demo:evt_..."],
+      "supersedes": []
+    }
+  ],
+  "wiki": [{"path": "testing.md", "content": "# Testing\n..."}]
+}
+```
+
+已有笔记携带 `id` 时表示更新；省略 `id` 会创建新笔记，因此必须提供有效证据。完整适配器见 [`examples/command_dreamer.py`](examples/command_dreamer.py)。
+
+</details>
+
+## 直接写入与证据
 
 ```bash
 dreammem remember "这个仓库使用 pnpm。" \
   --kind rule --topic tooling --status confirmed --tag javascript
 ```
 
-类型包括 `fact`、`preference`、`decision`、`rule`、`failure`、`reference`。状态包括 `confirmed`、`unverified`、`superseded`。
+类型包括 `fact`、`preference`、`decision`、`rule`、`failure`、`reference`。状态包括 `confirmed`、`unverified`、`superseded`。被替代的笔记仍保留在磁盘上供审计，但不再进入召回和启动索引。
 
 手工记忆可以不附证据；模型生成的新记忆必须附证据。关联已有事件：
 
@@ -90,56 +230,26 @@ dreammem remember "这个仓库使用 pnpm。" \
   --kind rule --status confirmed --session demo --evidence demo:<event-id>
 ```
 
-不存在的证据会被拒绝。注意：**证据只能证明某段文字出现过，不能证明内容真实。** 使用前仍要根据当前代码和环境验证。
+不存在的证据会被拒绝。**证据只能证明某段文字出现过，不能证明内容真实。** 使用前仍需根据当前代码和环境验证。
 
-## 三种整理器
-
-### 1. Heuristic（默认）
-
-完全离线、结果可重复，只负责：
-
-- 提取 `--remember` 标记的事件；
-- 识别用户/系统事件中的 `/remember`、`记住：` 前缀；
-- 对规范化后的相同内容去重，旧条目进入 `superseded`；
-- 生成带来源链接的主题 wiki。
-
-它**不做语义理解，也不会智能纠错**。工具事件即使包含“记住：”也不会被自动提取，降低提示注入风险。
-
-### 2. Ollama（本地模型语义整理）
-
-```bash
-dreammem dream --provider ollama --model <本地模型> \
-  --session demo --instructions "优先保留经过验证的项目规则，标记过期命令。"
-```
-
-默认连接 `http://127.0.0.1:11434`，可用 `--url` 修改。无效 JSON、不安全路径、伪造证据和无证据的新笔记都会导致任务失败，正式记忆保持不变。模型输出仍然不受信任，必须检查 diff。
-
-### 3. 外部命令（任意模型或 Agent）
-
-```bash
-dreammem dream --provider command \
-  --command "python3 examples/command_dreamer.py"
-```
-
-适配器从 stdin 接收包含 `system_prompt`、`instructions`、`notes`、`transcripts` 的 JSON，并向 stdout 返回 `upserts` 和 `wiki`。完整协议见 [英文 README](README.md#external-command-bring-any-model-or-agent) 和 [示例](examples/command_dreamer.py)。
-
-## 目录结构
+## 存储布局
 
 ```text
 .dreammem/
-├── memory/
-│   ├── MEMORY.md
-│   ├── notes/
-│   └── wiki/
-├── transcripts/       # 带 SHA-256 哈希链的 JSONL 原始事件
-├── staging/           # 候选记忆、整理元数据和 proposal
-├── versions/          # 每次正式变更后的完整快照
 ├── config.json
 ├── state.json
-└── index.sqlite3
+├── index.sqlite3
+├── memory/
+│   ├── MEMORY.md
+│   ├── notes/<topic>/<note-id>.md
+│   └── wiki/<topic>.md
+├── transcripts/<session-id>.jsonl
+├── staging/<dream-id>/
+│   ├── job.json
+│   ├── proposal.json
+│   └── candidate/
+└── versions/v000001/ ... vNNNNNN/
 ```
-
-召回优先使用 SQLite FTS5；如果运行环境没有 FTS5，则使用子串匹配。中文检索也有子串兜底。
 
 ## 版本与回滚
 
@@ -149,14 +259,15 @@ dreammem rollback v000003
 dreammem status
 ```
 
-候选会记录基准版本。如果整理后正式记忆又发生变化，`apply` 会拒绝过期候选，避免覆盖新写入。
+候选会记录基准版本。如果整理后正式记忆又发生变化，`apply` 会拒绝过期候选，避免覆盖新写入。回滚同样生成新版本，因此恢复操作本身也可审计。
 
-## 当前边界
+## 安全与当前边界
 
 - 面向单用户本地场景，不是多租户服务。
-- 会话和记忆是明文，需要像其他敏感文件一样保护目录。
-- 默认去重不是语义去重。
-- 证据校验不能替代事实校验；模型仍可能写出有证据但解释错误的内容。
+- 会话和记忆以明文保存，需要像其他敏感文件一样保护存储目录。
+- 证据校验不能替代事实校验；模型仍可能生成有来源但解释错误的内容。
+- 整理模型可能受到提示注入影响。候选隔离、证据校验和人工审查用于降低风险，而不是把模型输出视为可信指令。
+- 默认去重只进行空白和大小写规范化后的精确匹配，不是语义去重。
 - 尚未提供云同步、向量检索、自动定时和完整评测套件。
 
 ## 开发与测试
@@ -164,6 +275,10 @@ dreammem status
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 python3 -m compileall -q src tests
+
+npm ci --prefix plugins/dsh
+DREAMMEM_TEST_COMMAND=dreammem npm test --prefix plugins/dsh
+npm pack ./plugins/dsh --dry-run
 ```
 
 贡献时请保持 [CONTRIBUTING.md](CONTRIBUTING.md) 中的安全不变量，并为修复补充测试。
