@@ -17,6 +17,7 @@ DreamMem separates raw conversations, durable memory, and context injection. Age
 - **Automatic, auditable dreaming**: validated changes are applied and snapshotted by default; `--review` switches to an explicit `diff → apply/discard` workflow.
 - **Salience and hierarchy maintenance**: every note carries `salience`; low-scoring new notes are rejected, while the startup index prioritizes importance, confirmation, and recency.
 - **Traceable evidence and semantic correction**: new model notes must cite real `session-id:event-id` references. Corrections to existing notes require current transcript evidence, allowing models to fix memory against original events.
+- **MemCell boundaries**: raw events are cut into immutable, closed MemCells before consolidation; the open tail stays pending, and notes record the cell that supports their evidence.
 - **Four memory layers**: raw transcripts, evidence-linked notes, topic wikis, and a small startup index have distinct responsibilities instead of growing one unbounded `MEMORY.md`.
 - **Recoverable version history**: every live mutation creates a full snapshot. Rollback creates a new version rather than erasing history, and stale candidates are rejected.
 - **Bounded startup with agent-led recall**: only `MEMORY.md` (up to 200 lines and 25 KiB) is injected automatically. The main agent searches compact candidates, reads selected notes or wikis, follows links, and inspects original evidence instead of receiving every match upfront.
@@ -35,6 +36,7 @@ DreamMem separates evidence capture, memory consolidation, policy validation, an
 flowchart LR
     Host["Agent / CLI / DSH plugin"]
     Raw[("transcripts/<br/>raw events + hash chain")]
+    Cells[("memcells.sqlite3<br/>closed MemCells")]
     Consolidator["Consolidator<br/>Heuristic · Ollama · Command"]
     Staging["staging/<br/>candidate memory"]
     Review{"Write policy<br/>auto / review"}
@@ -46,7 +48,8 @@ flowchart LR
     Rejected["Candidate rejected<br/>live memory unchanged"]
 
     Host -->|"capture events"| Raw
-    Raw --> Consolidator
+    Raw -->|"pending events"| Cells
+    Cells -->|"closed cells only"| Consolidator
     Live -->|"existing memory"| Consolidator
     Consolidator --> Staging --> Review
     Review -->|"auto: validate and apply"| Live
@@ -62,11 +65,12 @@ flowchart LR
 Core invariants:
 
 1. Raw transcripts are append-only; consolidators never modify their evidence.
-2. Consolidators write only candidates; model output must pass store validation and the write policy instead of directly modifying live memory.
-3. New model notes require valid evidence and sufficient `salience`; tool output cannot promote itself into durable memory through a text prefix.
-4. Automatic and manual `apply` both check the candidate's base revision so consolidation cannot overwrite newer changes.
-5. No-op runs create no version; every actual mutation remains inspectable with diff and recoverable with rollback.
-6. Startup injection contains only the bounded index. Full memories are recalled on demand and treated as untrusted context.
+2. Raw events are cut into immutable MemCells before consolidation. Only closed cells are consolidated; the open tail stays pending and is not evidence yet.
+3. Consolidators write only candidates; model output must pass store validation and the write policy instead of directly modifying live memory.
+4. New model notes require valid evidence, at least one closed MemCell, and sufficient `salience`; tool output cannot promote itself into durable memory through a text prefix.
+5. Automatic and manual `apply` both check the candidate's base revision so consolidation cannot overwrite newer changes.
+6. No-op runs create no version; every actual mutation remains inspectable with diff and recoverable with rollback.
+7. Startup injection contains only the bounded index. Full memories are recalled on demand and treated as untrusted context.
 
 ### Four memory layers
 
@@ -78,6 +82,42 @@ Core invariants:
 | Injection index | `memory/MEMORY.md` | Provide a small navigation document loaded at startup, not a copy of every memory |
 
 SQLite is a retrieval index, not a replacement for the auditable files above. Notes use JSON-valued YAML front matter, keeping them readable as Markdown and parseable without a YAML dependency.
+
+### MemCell boundaries
+
+Summarizing directly from a raw append-only log has a structural problem: the newest events are still being produced, so any note built from them can be invalidated by the next message. DreamMem therefore cuts transcripts into **MemCells** first, and consolidation only ever reads closed cells. A MemCell is a slice of evidence, not a memory: it is immutable, it owns each of its events exactly once, and it records why it was closed.
+
+```text
+transcripts/<session>.jsonl   append-only, hash-chained
+        │
+        │  events not yet in the ledger
+        ▼
+  boundary detector ──► Cuts(ends, tail_start)
+        │                       │
+        │ ends                  │ tail
+        ▼                       ▼
+  closed MemCell ────────► pending buffer
+  (immutable, hashed)      (not evidence yet)
+        │
+        ▼
+     dream()  ──► notes with memcell_ids
+```
+
+The default detector is deterministic and turn-aware:
+
+| Rule | `cut_reason` | Behavior |
+| --- | --- | --- |
+| A new direct user message arrives after the cell already contains a user message and assistant/tool activity | `user-turn` | Close the current cell, start a new one |
+| Consecutive user messages | — | Kept together, so one task is not split into fragments |
+| Cell reaches 40 events | `event-limit` | Hard cap |
+| Cell reaches 24,000 characters | `char-limit` | Hard cap |
+| `final=True` (`dream`, `segment --final`, DSH idle flush) | `final` | Close the tail |
+
+Everything after the last cut stays as `tail`. A tail is deliberately **not** evidence: `dream` runs with `final=True`, so a session is fully closed before consolidation, while interactive `segment` without `--final` lets a live session accumulate without prematurely freezing an in-progress turn.
+
+Each closed cell is written to `memcells.sqlite3` with a deterministic `mc_` identifier derived from its event set, so re-running segmentation never duplicates a cell and a replayed message is not cut twice. Notes carry `memcell_ids`, and the store validates that every declared cell is either supported by the note's evidence or inherited from the event that produced it — a model cannot attach a note to an unrelated conversation slice.
+
+Boundary detection is a protocol (`BoundaryOperator`), so a semantic, model-driven cutter can replace the deterministic one without touching the store. Only the deterministic implementation ships today.
 
 ### Progressive, agent-led recall
 
@@ -100,8 +140,9 @@ This is **agentic navigation over lexical search**, not vector search: FTS5/BM25
 
 | Module | Responsibility |
 | --- | --- |
-| [`src/dreammem/models.py`](src/dreammem/models.py) | Data models and serialization for notes, proposals, and recall results |
-| [`src/dreammem/store.py`](src/dreammem/store.py) | Raw events, candidate isolation, evidence validation, bounded page/evidence reads, versions, apply, and rollback |
+| [`src/dreammem/models.py`](src/dreammem/models.py) | Data models and serialization for notes, MemCells, proposals, and recall results |
+| [`src/dreammem/boundary.py`](src/dreammem/boundary.py) | Deterministic turn-aware MemCell segmentation and the `BoundaryOperator` protocol |
+| [`src/dreammem/store.py`](src/dreammem/store.py) | Raw events, MemCell ledger, candidate isolation, evidence validation, bounded page/evidence reads, versions, apply, and rollback |
 | [`src/dreammem/consolidate.py`](src/dreammem/consolidate.py) | Heuristic, Ollama, and external-command consolidators |
 | [`src/dreammem/index.py`](src/dreammem/index.py) | Bounded `MEMORY.md`, FTS5 indexing, and substring recall |
 | [`src/dreammem/cli.py`](src/dreammem/cli.py) | Command-line interface for people and host integrations |
@@ -140,7 +181,9 @@ dreammem log "Run project tests with pytest." \
 dreammem log "pytest tests -q passed." \
   --session demo --role tool --tool-name bash
 
-# 3. Consolidate and auto-apply validated changes; no-op runs create no version.
+# 3. Segment raw events into closed MemCells, then consolidate them.
+dreammem segment --session demo --final
+dreammem memcells --session demo
 dreammem dream --provider heuristic --session demo
 
 # 4. Inspect any run later, including an automatically applied dream.
@@ -179,7 +222,7 @@ The native [DSH plugin](plugins/dsh/README.md) provides:
 - compact candidate search, full note/wiki reads, link navigation, and bounded original-evidence windows;
 - optional `autoRecall: true` compatibility mode that eagerly injects full memories for new direct user queries;
 - user, assistant, and tool-event capture when a session becomes idle, with external event IDs preventing duplicate writes;
-- automatic dreaming when new events arrive, without duplicate consolidation on repeated idle notifications;
+- automatic segmentation into closed MemCells, then automatic dreaming when new events arrive, without duplicate consolidation on repeated idle notifications;
 - `dreammem_dream run` for validated automatic changes and `propose` for human-reviewed candidates; rollback remains under human CLI control.
 
 ```bash
@@ -225,7 +268,7 @@ dreammem dream --provider command \
   --command "python3 examples/command_dreamer.py"
 ```
 
-The adapter receives one JSON object on stdin with `system_prompt`, `instructions`, `notes`, `transcripts`, and the current `wiki`. It returns `upserts` and `wiki` on stdout. Each multi-pass iteration receives the state produced by the previous pass.
+The adapter receives one JSON object on stdin with `system_prompt`, `instructions`, `notes`, `memcells`, and the current `wiki`. `memcells` contains only closed cells, each with its `id`, `session_id`, `cut_reason`, and `events`. It returns `upserts` and `wiki` on stdout. Each multi-pass iteration receives the state produced by the previous pass.
 
 <details>
 <summary>View the external-command response format</summary>
@@ -241,6 +284,7 @@ The adapter receives one JSON object on stdin with `system_prompt`, `instruction
       "content": "Run tests with pytest.",
       "session_ids": ["demo"],
       "evidence": ["demo:evt_..."],
+      "memcell_ids": ["mc_..."],
       "supersedes": []
     }
   ],
@@ -248,7 +292,7 @@ The adapter receives one JSON object on stdin with `system_prompt`, `instruction
 }
 ```
 
-An existing note `id` updates that note; omitting `id` creates a new note and therefore requires valid evidence. See [`examples/command_dreamer.py`](examples/command_dreamer.py) for a complete adapter.
+An existing note `id` updates that note; omitting `id` creates a new note and therefore requires valid evidence and a closed MemCell. `memcell_ids` is optional — DreamMem infers the cells from `evidence` — but a declared cell that its evidence does not support is rejected. See [`examples/command_dreamer.py`](examples/command_dreamer.py) for a complete adapter.
 
 </details>
 
@@ -261,7 +305,7 @@ dreammem remember "Use pnpm for this repository." \
 
 Valid kinds are `fact`, `preference`, `decision`, `rule`, `failure`, and `reference`. Statuses are `confirmed`, `unverified`, and `superseded`. Set `--salience 0.9` to control index priority; direct writes default to `1.0`. Superseded notes remain on disk for audit but disappear from recall and the startup index.
 
-Manual notes may omit evidence; new model-generated notes must include it. To attach an existing event:
+Manual notes may omit evidence; new model-generated notes must include it. When the cited events belong to a closed MemCell, the note inherits that cell automatically. To attach an existing event:
 
 ```bash
 dreammem remember "Use pnpm for this repository." \
@@ -277,6 +321,7 @@ Unknown evidence is rejected. **Evidence proves that text occurred in a transcri
 ├── config.json
 ├── state.json
 ├── index.sqlite3
+├── memcells.sqlite3
 ├── memory/
 │   ├── MEMORY.md
 │   ├── notes/<topic>/<note-id>.md
@@ -288,6 +333,17 @@ Unknown evidence is rejected. **Evidence proves that text occurred in a transcri
 │   └── candidate/
 └── versions/v000001/ ... vNNNNNN/
 ```
+
+`memcells.sqlite3` holds the ledger: `memcells` records each closed cell's session, time range, cut reason, event count, and content hash; `memcell_events` maps every event to exactly one cell, which is also how DreamMem knows which events are still pending.
+
+```bash
+dreammem segment              # close cells for every session, keep the tail open
+dreammem segment --session demo --final   # also close the tail
+dreammem memcells --session demo          # list closed cells
+dreammem status                           # memcell and pending-event counts
+```
+
+Segmenting is idempotent: the same events always produce the same `mc_` identifier, so repeated runs add nothing. `dream` segments with `final=True` before consolidating, so a normal consolidation never reads a half-finished turn.
 
 ## Versions and rollback
 
@@ -308,6 +364,7 @@ A candidate records its base revision. If live memory changes before `apply`, Dr
 - Automatic application automates the workflow, not factual correctness. Roll back to a prior version when memory pollution is discovered.
 - Default deduplication is exact after whitespace and case normalization, not semantic similarity.
 - `learning.py` currently defines only the learning-loop contract and TODO; autonomous hypothesis testing is not implemented.
+- MemCell boundaries are deterministic turn/fixed-limit cuts today. `BoundaryOperator` is the extension point for a semantic cutter, which is not implemented.
 - DreamMem does not yet provide hosted synchronization, vector search, cron scheduling, or a complete memory-quality benchmark suite.
 
 ## Development

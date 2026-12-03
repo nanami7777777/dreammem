@@ -50,6 +50,7 @@ class Note:
     updated_at: str = field(default_factory=utc_now)
     session_ids: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
+    memcell_ids: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     supersedes: list[str] = field(default_factory=list)
     path: str = ""
@@ -70,6 +71,10 @@ class Note:
             raise ValueError(f"unsafe memory id: {self.id}")
         self.session_ids = sorted({str(item) for item in self.session_ids if item})
         self.evidence = sorted({str(item) for item in self.evidence if item})
+        self.memcell_ids = sorted({str(item) for item in self.memcell_ids if item})
+        for cell_id in self.memcell_ids:
+            if not re.fullmatch(r"mc_[A-Za-z0-9_-]+", cell_id):
+                raise ValueError(f"unsafe MemCell id: {cell_id}")
         self.tags = sorted({slugify(str(item)) for item in self.tags if item})
         self.supersedes = sorted({str(item) for item in self.supersedes if item and item != self.id})
 
@@ -89,6 +94,7 @@ class Note:
             "updated_at": self.updated_at,
             "session_ids": self.session_ids,
             "evidence": self.evidence,
+            "memcell_ids": self.memcell_ids,
             "tags": self.tags,
             "supersedes": self.supersedes,
         }
@@ -125,6 +131,7 @@ class Note:
             updated_at=str(metadata.get("updated_at", utc_now())),
             session_ids=list(metadata.get("session_ids", [])),
             evidence=list(metadata.get("evidence", [])),
+            memcell_ids=list(metadata.get("memcell_ids", [])),
             tags=list(metadata.get("tags", [])),
             supersedes=list(metadata.get("supersedes", [])),
             path=relative,
@@ -141,9 +148,37 @@ class Note:
             "updated_at": self.updated_at,
             "session_ids": self.session_ids,
             "evidence": self.evidence,
+            "memcell_ids": self.memcell_ids,
             "tags": self.tags,
             "supersedes": self.supersedes,
             "path": self.path,
+        }
+
+
+@dataclass(frozen=True)
+class MemCell:
+    """One closed, immutable evidence slice cut from a session transcript."""
+
+    id: str
+    session_id: str
+    event_ids: list[str]
+    started_at: str
+    ended_at: str
+    cut_reason: str
+    content_hash: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "event_ids": self.event_ids,
+            "event_count": len(self.event_ids),
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "cut_reason": self.cut_reason,
+            "content_hash": self.content_hash,
+            "created_at": self.created_at,
         }
 
 

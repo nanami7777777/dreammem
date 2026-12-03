@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 
+from dreammem.boundary import TurnBoundaryDetector
 from dreammem.cli import main
 from dreammem.consolidate import parse_proposal
 from dreammem.index import MAX_INDEX_BYTES, MAX_INDEX_LINES, render_memory_index
@@ -131,14 +132,17 @@ class StoreTest(unittest.TestCase):
         script = """
 import json, sys
 request = json.load(sys.stdin)
-session = request['transcripts']['demo'][0]
+assert 'transcripts' not in request
+cell = request['memcells'][0]
+event = cell['events'][0]
 print(json.dumps({'upserts': [{
     'content': 'A grounded rule',
     'kind': 'rule',
     'topic': 'testing',
     'status': 'confirmed',
     'session_ids': ['demo'],
-    'evidence': ['demo:' + session['id']]
+    'evidence': ['demo:' + event['id']],
+    'memcell_ids': [cell['id']]
 }], 'wiki': []}))
 """
         command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
@@ -177,6 +181,103 @@ print(json.dumps({'upserts': [{
         raw = next(result for result in results if result.kind == "transcript")
         self.assertIn(event["id"], raw.path)
         self.assertEqual(raw.status, "raw")
+
+    def test_turn_boundary_keeps_tail_until_final(self) -> None:
+        first = self.store.log_event("demo", "first task")
+        first_answer = self.store.log_event("demo", "working on it", role="assistant")
+        first_tool = self.store.log_event("demo", "tool finished", role="tool", tool_name="bash")
+        second = self.store.log_event("demo", "second task")
+        second_answer = self.store.log_event("demo", "second answer", role="assistant")
+
+        closed = self.store.segment_session("demo", final=False)
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0].event_ids, [first["id"], first_answer["id"], first_tool["id"]])
+        self.assertEqual(closed[0].cut_reason, "user-turn")
+        self.assertEqual(self.store.pending_event_count("demo"), 2)
+        self.assertEqual(self.store.segment_session("demo", final=False), [])
+
+        tail = self.store.segment_session("demo", final=True)
+        self.assertEqual(len(tail), 1)
+        self.assertEqual(tail[0].event_ids, [second["id"], second_answer["id"]])
+        self.assertEqual(tail[0].cut_reason, "final")
+        self.assertEqual(self.store.pending_event_count("demo"), 0)
+        self.assertEqual(len(self.store.list_memcells()), 2)
+
+    def test_dream_links_notes_to_their_closed_memcell(self) -> None:
+        self.store.log_event("demo", "记住：第一条长期规则", remember=True)
+        self.store.log_event("demo", "first done", role="assistant")
+        self.store.log_event("demo", "记住：第二条长期规则", remember=True)
+        self.store.log_event("demo", "second done", role="assistant")
+
+        job = self.store.dream()
+        self.assertEqual(job["status"], "applied")
+        self.assertEqual(job["memcell_count"], 2)
+        self.assertEqual(job["new_memcell_count"], 2)
+        notes = self.store.list_notes(include_superseded=False)
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(all(len(note.memcell_ids) == 1 for note in notes))
+        self.assertEqual(len({note.memcell_ids[0] for note in notes}), 2)
+        self.assertEqual(job["memcell_count"], len(self.store.list_memcells()))
+
+    def test_memcell_boundary_rejects_evidence_outside_declared_cell(self) -> None:
+        first = self.store.log_event("demo", "first source")
+        self.store.log_event("demo", "done", role="assistant")
+        second = self.store.log_event("demo", "second source")
+        self.store.log_event("demo", "done", role="assistant")
+        self.store.segment_session("demo", final=True)
+        cells = self.store.list_memcells()
+        self.assertEqual(len(cells), 2)
+        script = f"""
+import json
+print(json.dumps({{'upserts': [{{
+    'content': 'cross-cell hallucination', 'kind': 'fact', 'status': 'unverified',
+    'evidence': ['demo:{first["id"]}', 'demo:{second["id"]}'],
+    'memcell_ids': ['{cells[0].id}']
+}}], 'wiki': []}}))
+"""
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        with self.assertRaises(DreamMemError):
+            self.store.dream(provider="command", command=command)
+        self.assertEqual(self.store.status()["active_notes"], 0)
+
+    def test_manual_note_inherits_existing_memcell(self) -> None:
+        event = self.store.log_event("demo", "manual evidence")
+        self.store.segment_session("demo", final=True)
+        cell = self.store.list_memcells()[0]
+        note = self.store.remember(
+            "Manual durable rule", kind="rule", session_id="demo",
+            evidence=[f"demo:{event['id']}"],
+        )
+        self.assertEqual(note.memcell_ids, [cell.id])
+        self.assertTrue(self.store.doctor()["ok"])
+
+    def test_unchanged_upsert_without_memcell_ids_is_still_a_noop(self) -> None:
+        self.store.log_event("demo", "记住：keep this rule", remember=True)
+        self.store.log_event("demo", "noted", role="assistant")
+        self.store.dream()
+        note = self.store.list_notes()[0]
+        self.assertEqual(len(note.memcell_ids), 1)
+        revision = self.store.status()["revision"]
+
+        payload = {
+            "upserts": [{
+                "id": note.id,
+                "content": note.content,
+                "kind": note.kind,
+                "topic": note.topic,
+                "status": note.status,
+                "salience": note.salience,
+                "session_ids": note.session_ids,
+                "evidence": note.evidence,
+            }],
+            "wiki": [],
+        }
+        script = f"import json; print(json.dumps({payload!r}))"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        job = self.store.dream(provider="command", command=command)
+        self.assertEqual(job["status"], "unchanged")
+        self.assertEqual(self.store.status()["revision"], revision)
+        self.assertEqual(self.store.list_notes()[0].memcell_ids, note.memcell_ids)
 
     def test_agent_can_navigate_wiki_and_read_original_evidence(self) -> None:
         self.store.log_event("demo", "before the incident")
@@ -327,6 +428,29 @@ else:
             parse_proposal({"upserts": [], "wiki": [{"path": "x.md"}]})
 
 
+class BoundaryTest(unittest.TestCase):
+    def test_hard_limits_close_cells_and_leave_a_tail(self) -> None:
+        events = [
+            {"id": f"evt_{index}", "role": "user" if index == 0 else "assistant", "content": "x" * 6}
+            for index in range(3)
+        ]
+        detector = TurnBoundaryDetector(max_events=2, max_chars=1000)
+        segmentation = detector.segment(events, final=False)
+        self.assertEqual(len(segmentation.cells), 1)
+        self.assertEqual(segmentation.cells[0].reason, "event-limit")
+        self.assertEqual([event["id"] for event in segmentation.tail], ["evt_2"])
+
+    def test_character_limit_closes_a_cell(self) -> None:
+        events = [
+            {"id": "evt_0", "role": "user", "content": "x" * 12},
+            {"id": "evt_1", "role": "assistant", "content": "y" * 12},
+        ]
+        detector = TurnBoundaryDetector(max_events=10, max_chars=10)
+        segmentation = detector.segment(events, final=False)
+        self.assertEqual(len(segmentation.cells), 2)
+        self.assertEqual(segmentation.cells[1].reason, "char-limit")
+
+
 class IndexTest(unittest.TestCase):
     def test_injected_index_obeys_line_and_byte_limits(self) -> None:
         notes = [
@@ -384,6 +508,45 @@ class CliTest(unittest.TestCase):
             with redirect_stdout(doctor_output):
                 self.assertEqual(main(["--root", root, "doctor"]), 0)
             self.assertTrue(json.loads(doctor_output.getvalue())["ok"])
+
+    def test_segment_and_memcells_commands_are_machine_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "memory")
+            with redirect_stdout(io.StringIO()):
+                main(["--root", root, "init"])
+                main(["--root", root, "log", "first task", "--session", "demo"])
+                main(["--root", root, "log", "first answer", "--session", "demo", "--role", "assistant"])
+                main(["--root", root, "log", "second task", "--session", "demo"])
+                main(["--root", root, "log", "second answer", "--session", "demo", "--role", "assistant"])
+            segment_output = io.StringIO()
+            with redirect_stdout(segment_output):
+                self.assertEqual(main(["--root", root, "segment", "--final", "--json"]), 0)
+            segmented = json.loads(segment_output.getvalue())
+            self.assertEqual(len(segmented["cells"]), 2)
+            self.assertEqual(segmented["sessions"][0]["pending_after"], 0)
+            memcells_output = io.StringIO()
+            with redirect_stdout(memcells_output):
+                self.assertEqual(main(["--root", root, "memcells", "--json"]), 0)
+            cells = json.loads(memcells_output.getvalue())
+            self.assertEqual(len(cells), 2)
+            self.assertEqual(cells[0]["id"], segmented["cells"][0]["id"])
+
+    def test_segment_accepts_unsanitized_session_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "memory")
+            with redirect_stdout(io.StringIO()):
+                main(["--root", root, "init"])
+                main(["--root", root, "log", "a task", "--session", "Other Session"])
+                main(["--root", root, "log", "an answer", "--session", "Other Session", "--role", "assistant"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    main(["--root", root, "segment", "--session", "Other Session", "--final", "--json"]), 0,
+                )
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["sessions"][0]["session_id"], "other-session")
+            self.assertEqual(result["sessions"][0]["pending_before"], 2)
+            self.assertEqual(result["sessions"][0]["pending_after"], 0)
 
     def test_read_and_evidence_commands_are_machine_readable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

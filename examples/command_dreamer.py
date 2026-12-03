@@ -16,8 +16,9 @@ known_evidence = {
     for evidence in note.get("evidence", [])
 }
 upserts = []
-for session_id, events in request["transcripts"].items():
-    for event in events:
+for cell in request["memcells"]:
+    session_id = cell["session_id"]
+    for event in cell["events"]:
         evidence = f"{session_id}:{event['id']}"
         if not event.get("metadata", {}).get("remember") or evidence in known_evidence:
             continue
@@ -30,6 +31,7 @@ for session_id, events in request["transcripts"].items():
             "content": event["content"],
             "session_ids": [session_id],
             "evidence": [evidence],
+            "memcell_ids": [cell["id"]],
             "tags": event.get("metadata", {}).get("tags", []),
             "supersedes": [],
         })

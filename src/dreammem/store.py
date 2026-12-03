@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import difflib
 import hashlib
 import json
@@ -11,13 +11,15 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from typing import Iterator
 from uuid import uuid4
 
+from .boundary import BoundaryOperator, create_boundary_operator
 from .index import MAX_INDEX_BYTES, MAX_INDEX_LINES, MemoryIndex, render_memory_index
-from .models import Note, Proposal, RecallResult, new_id, slugify, utc_now
+from .models import MemCell, Note, Proposal, RecallResult, new_id, slugify, utc_now
 
 
 class DreamMemError(RuntimeError):
@@ -71,6 +73,7 @@ class Store:
         self.config_path = self.root / "config.json"
         self.state_path = self.root / "state.json"
         self.database = self.root / "index.sqlite3"
+        self.memcells_database = self.root / "memcells.sqlite3"
 
     @property
     def initialized(self) -> bool:
@@ -123,6 +126,7 @@ class Store:
             _atomic_write(self.config_path, _json_dump({"format_version": 1, "created_at": utc_now()}))
             _atomic_write(self.state_path, _json_dump({"revision": 0}))
             _atomic_write(self.memory / "MEMORY.md", render_memory_index([]))
+            self._init_memcell_schema()
             self._reindex()
             self._commit("Initialize memory")
 
@@ -225,6 +229,7 @@ class Store:
             salience=salience,
             session_ids=[slugify(session_id)] if session_id else [],
             evidence=evidence or [],
+            memcell_ids=self.memcells_for_evidence(evidence or []),
             tags=tags or [],
         )
         note.path = f"notes/{note.topic}/{note.id}.md"
@@ -313,6 +318,192 @@ class Store:
             events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
             transcripts[path.stem] = events
         return transcripts
+
+    def _init_memcell_schema(self) -> None:
+        self.memcells_database.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.memcells_database)) as connection, connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS memcells ("
+                "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, started_at TEXT NOT NULL, "
+                "ended_at TEXT NOT NULL, cut_reason TEXT NOT NULL, event_count INTEGER NOT NULL, "
+                "content_hash TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS memcell_events ("
+                "event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, memcell_id TEXT NOT NULL, "
+                "position INTEGER NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS ix_memcells_session "
+                "ON memcells(session_id, started_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS ix_memcell_events_cell "
+                "ON memcell_events(memcell_id, position)"
+            )
+
+    def _memcell_connection(self):
+        self._init_memcell_schema()
+        connection = sqlite3.connect(self.memcells_database)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @staticmethod
+    def _hash_events(events: list[dict]) -> str:
+        encoded = json.dumps(events, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _memcell_id(session_id: str, event_ids: list[str]) -> str:
+        digest = hashlib.sha256((session_id + "\0" + "\0".join(event_ids)).encode("utf-8")).hexdigest()
+        return f"mc_{digest[:12]}"
+
+    def _closed_event_ids(self, session_id: str) -> set[str]:
+        with closing(self._memcell_connection()) as connection:
+            return {
+                str(row["event_id"])
+                for row in connection.execute(
+                    "SELECT event_id FROM memcell_events WHERE session_id = ?", (session_id,),
+                )
+            }
+
+    def pending_event_count(self, session_id: str) -> int:
+        self._require_init()
+        session = slugify(session_id)
+        events = self.read_transcripts([session])[session]
+        closed = self._closed_event_ids(session)
+        return sum(event["id"] not in closed for event in events)
+
+    def segment_session(
+        self,
+        session_id: str,
+        *,
+        final: bool = False,
+        boundary: BoundaryOperator | None = None,
+    ) -> list[MemCell]:
+        """Cut unclaimed events into durable MemCells.
+
+        Only closed cells are written. The unclosed tail remains represented by
+        transcript events without a memcell_events row, so a crash or restart
+        can resume without losing messages.
+        """
+        self._require_init()
+        session_id = slugify(session_id)
+        with self._lock():
+            events = self.read_transcripts([session_id])[session_id]
+            closed = self._closed_event_ids(session_id)
+            pending = [event for event in events if event["id"] not in closed]
+            if not pending:
+                return []
+            segmentation = (boundary or create_boundary_operator()).segment(pending, final=final)
+            if not segmentation.cells:
+                return []
+            created_at = utc_now()
+            created: list[MemCell] = []
+            with closing(self._memcell_connection()) as connection, connection:
+                for segment in segmentation.cells:
+                    event_ids = [str(event["id"]) for event in segment.events]
+                    cell_id = self._memcell_id(session_id, event_ids)
+                    content_hash = self._hash_events(segment.events)
+                    started_at = str(segment.events[0].get("created_at", ""))
+                    ended_at = str(segment.events[-1].get("created_at", started_at))
+                    connection.execute(
+                        "INSERT INTO memcells "
+                        "(id, session_id, started_at, ended_at, cut_reason, event_count, content_hash, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            cell_id, session_id, started_at, ended_at, segment.reason,
+                            len(event_ids), content_hash, created_at,
+                        ),
+                    )
+                    connection.executemany(
+                        "INSERT INTO memcell_events (event_id, session_id, memcell_id, position) "
+                        "VALUES (?, ?, ?, ?)",
+                        [
+                            (event_id, session_id, cell_id, position)
+                            for position, event_id in enumerate(event_ids)
+                        ],
+                    )
+                    created.append(MemCell(
+                        id=cell_id, session_id=session_id, event_ids=event_ids,
+                        started_at=started_at, ended_at=ended_at, cut_reason=segment.reason,
+                        content_hash=content_hash, created_at=created_at,
+                    ))
+            return created
+
+    def list_memcells(self, session_ids: list[str] | None = None) -> list[MemCell]:
+        """Closed MemCells in insertion order, which follows transcript order."""
+        self._require_init()
+        with closing(self._memcell_connection()) as connection:
+            if session_ids:
+                sessions = [slugify(session_id) for session_id in session_ids]
+                placeholders = ",".join("?" for _ in sessions)
+                rows = connection.execute(
+                    f"SELECT * FROM memcells WHERE session_id IN ({placeholders}) ORDER BY rowid",
+                    sessions,
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM memcells ORDER BY rowid"
+                ).fetchall()
+            cells: list[MemCell] = []
+            for row in rows:
+                event_ids = [
+                    str(item["event_id"])
+                    for item in connection.execute(
+                        "SELECT event_id FROM memcell_events WHERE memcell_id = ? ORDER BY position",
+                        (row["id"],),
+                    )
+                ]
+                cells.append(MemCell(
+                    id=str(row["id"]), session_id=str(row["session_id"]),
+                    event_ids=event_ids, started_at=str(row["started_at"]),
+                    ended_at=str(row["ended_at"]), cut_reason=str(row["cut_reason"]),
+                    content_hash=str(row["content_hash"]), created_at=str(row["created_at"]),
+                ))
+            return cells
+
+    def memcells_with_events(self, session_ids: list[str] | None = None) -> list[dict[str, object]]:
+        """Closed MemCells with their raw events, ordered for consolidation."""
+        cells = self.list_memcells(session_ids)
+        if not cells:
+            return []
+        sessions = sorted({cell.session_id for cell in cells})
+        transcripts = self.read_transcripts(sessions)
+        event_index = {
+            (session_id, event["id"]): event
+            for session_id, events in transcripts.items()
+            for event in events
+        }
+        payload: list[dict[str, object]] = []
+        for cell in cells:
+            events = []
+            for event_id in cell.event_ids:
+                event = event_index.get((cell.session_id, event_id))
+                if event is None:
+                    raise DreamMemError(f"memcell {cell.id} references missing event {event_id}")
+                events.append(event)
+            if self._hash_events(events) != cell.content_hash:
+                raise DreamMemError(f"memcell {cell.id} content changed after it was closed")
+            payload.append({**cell.to_dict(), "events": events})
+        return payload
+
+    def memcells_for_evidence(self, evidence: list[str]) -> list[str]:
+        if not evidence:
+            return []
+        with closing(self._memcell_connection()) as connection:
+            ids: set[str] = set()
+            for reference in evidence:
+                if ":" not in reference:
+                    continue
+                session_id, event_id = reference.rsplit(":", 1)
+                row = connection.execute(
+                    "SELECT memcell_id FROM memcell_events WHERE session_id = ? AND event_id = ?",
+                    (slugify(session_id), event_id),
+                ).fetchone()
+                if row:
+                    ids.add(str(row["memcell_id"]))
+            return sorted(ids)
 
     def recall(self, query: str, limit: int = 8) -> list[RecallResult]:
         self._require_init()
@@ -480,16 +671,65 @@ class Store:
     def _event_ids(self, transcripts: dict[str, list[dict]]) -> set[str]:
         return {f"{session_id}:{event['id']}" for session_id, events in transcripts.items() for event in events}
 
+    @staticmethod
+    def _resolve_memcells(
+        note: Note,
+        old: Note | None,
+        known_cells: set[str],
+        event_to_cell: dict[str, str],
+    ) -> None:
+        """Validate and normalize which closed MemCells a note may claim.
+
+        A declared cell must either be supported by the note's own evidence or
+        already belong to the note being updated. Evidence from a cell the note
+        did not declare is rejected, so a model cannot merge unrelated slices.
+        """
+        declared_cells = set(note.memcell_ids)
+        unknown_cells = declared_cells - known_cells
+        if unknown_cells:
+            raise DreamMemError(f"note {note.id} has unknown MemCells: {sorted(unknown_cells)}")
+        inferred_cells = {
+            event_to_cell[reference]
+            for reference in note.evidence
+            if reference in event_to_cell
+        }
+        if declared_cells:
+            for reference in note.evidence:
+                cell_id = event_to_cell.get(reference)
+                if cell_id and cell_id not in declared_cells:
+                    raise DreamMemError(
+                        f"note {note.id} cites evidence outside its declared MemCells: {reference}"
+                    )
+        inherited = set(old.memcell_ids if old else [])
+        unsupported_cells = declared_cells - inferred_cells - inherited
+        if unsupported_cells:
+            raise DreamMemError(
+                f"note {note.id} declares MemCells not supported by its evidence: {sorted(unsupported_cells)}"
+            )
+        note.memcell_ids = sorted(declared_cells | inferred_cells | inherited)
+        if old is None and not note.memcell_ids:
+            raise DreamMemError(f"new dreamed note {note.id} is not linked to a closed MemCell")
+
     def _apply_proposal(
         self,
         candidate: Path,
         proposal: Proposal,
-        transcripts: dict[str, list[dict]],
+        memcells: list[dict[str, object]],
         *,
         min_salience: float = 0.0,
     ) -> dict[str, object]:
         existing = {note.id: note for note in self._notes_at(candidate)}
-        valid_evidence = self._event_ids(transcripts)
+        valid_evidence = {
+            f"{cell['session_id']}:{event['id']}"
+            for cell in memcells
+            for event in cell["events"]
+        }
+        known_cells = {str(cell["id"]) for cell in memcells}
+        event_to_cell = {
+            f"{cell['session_id']}:{event['id']}": str(cell["id"])
+            for cell in memcells
+            for event in cell["events"]
+        }
         corrected: set[str] = set()
         synthesis: set[str] = set()
         rejected = 0
@@ -506,15 +746,6 @@ class Store:
                     if not set(note.evidence) & valid_evidence:
                         raise DreamMemError(f"corrected note {note.id} needs current transcript evidence")
                     corrected.add(note.id)
-                unchanged = (
-                    note.content == old.content and note.kind == old.kind and note.topic == old.topic
-                    and note.status == old.status and note.salience == old.salience
-                    and note.session_ids == old.session_ids and note.evidence == old.evidence
-                    and note.tags == old.tags and note.supersedes == old.supersedes
-                )
-                if unchanged:
-                    accepted_ids.add(note.id)
-                    continue
             else:
                 if not note.evidence:
                     raise DreamMemError(f"new dreamed note {note.id} has no evidence")
@@ -523,6 +754,18 @@ class Store:
             unknown = set(note.evidence) - allowed_evidence
             if unknown:
                 raise DreamMemError(f"note {note.id} has unknown evidence: {sorted(unknown)}")
+            self._resolve_memcells(note, old, known_cells, event_to_cell)
+            if old:
+                unchanged = (
+                    note.content == old.content and note.kind == old.kind and note.topic == old.topic
+                    and note.status == old.status and note.salience == old.salience
+                    and note.session_ids == old.session_ids and note.evidence == old.evidence
+                    and note.memcell_ids == old.memcell_ids
+                    and note.tags == old.tags and note.supersedes == old.supersedes
+                )
+                if unchanged:
+                    accepted_ids.add(note.id)
+                    continue
             note.updated_at = utc_now()
             _atomic_write(candidate / note.path, note.to_markdown())
             existing[note.id] = note
@@ -574,7 +817,17 @@ class Store:
             raise DreamMemError("dream passes must be between 1 and 5")
         if not 0.0 <= min_salience <= 1.0:
             raise DreamMemError("minimum salience must be between 0 and 1")
-        transcripts = self.read_transcripts(session_ids)
+        selected_sessions = (
+            [slugify(session_id) for session_id in session_ids]
+            if session_ids
+            else [path.stem for path in sorted(self.transcripts.glob("*.jsonl"))]
+        )
+        created_cells = [
+            cell
+            for session_id in selected_sessions
+            for cell in self.segment_session(session_id, final=True)
+        ]
+        memcells = self.memcells_with_events(selected_sessions)
         job_id = new_id("drm")
         base_revision = int(self._state()["revision"])
         base_fingerprint = self._fingerprint(self.memory)
@@ -588,7 +841,9 @@ class Store:
             "model": model,
             "base_revision": base_revision,
             "created_at": utc_now(),
-            "sessions": sorted(transcripts),
+            "sessions": sorted(selected_sessions),
+            "memcell_count": len(memcells),
+            "new_memcell_count": len(created_cells),
             "instructions": instructions,
             "requested_passes": passes,
             "min_salience": min_salience,
@@ -607,10 +862,10 @@ class Store:
             for pass_index in range(passes):
                 before = self._fingerprint(candidate)
                 proposal = consolidator.propose(
-                    self._notes_at(candidate), transcripts, instructions, self._wiki_at(candidate),
+                    self._notes_at(candidate), memcells, instructions, self._wiki_at(candidate),
                 )
                 stats = self._apply_proposal(
-                    candidate, proposal, transcripts, min_salience=min_salience,
+                    candidate, proposal, memcells, min_salience=min_salience,
                 )
                 completed_passes = pass_index + 1
                 rejected += int(stats["rejected"])
@@ -725,12 +980,16 @@ class Store:
         notes = self.list_notes(include_superseded=True)
         index_text = (self.memory / "MEMORY.md").read_text(encoding="utf-8")
         jobs = [_read_json(path) for path in self.staging.glob("drm_*/job.json")]
+        session_paths = sorted(self.transcripts.glob("*.jsonl"))
+        cells = self.list_memcells()
         return {
             "root": str(self.root),
             "revision": self._state()["revision"],
             "active_notes": sum(note.status != "superseded" for note in notes),
             "superseded_notes": sum(note.status == "superseded" for note in notes),
-            "sessions": len(list(self.transcripts.glob("*.jsonl"))),
+            "sessions": len(session_paths),
+            "memcells": len(cells),
+            "pending_events": sum(self.pending_event_count(path.stem) for path in session_paths),
             "proposed_dreams": sum(job["status"] == "proposed" for job in jobs),
             "index_lines": len(index_text.splitlines()),
             "index_bytes": len(index_text.encode("utf-8")),
@@ -750,6 +1009,7 @@ class Store:
         if len(index_text.encode("utf-8")) > MAX_INDEX_BYTES:
             issues.append("MEMORY.md exceeds 25 KiB")
         event_ids: set[str] = set()
+        events_by_key: dict[tuple[str, str], dict] = {}
         for path in sorted(self.transcripts.glob("*.jsonl")):
             previous_hash = ""
             for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -766,17 +1026,38 @@ class Store:
                         issues.append(f"{path.name}:{line_number}: invalid event hash")
                     previous_hash = stored_hash
                     event_ids.add(f"{path.stem}:{event['id']}")
+                    events_by_key[(path.stem, event["id"])] = event
                 except Exception as exc:
                     issues.append(f"{path.name}:{line_number}: {exc}")
+        try:
+            cells = self.list_memcells()
+        except Exception as exc:
+            cells = []
+            issues.append(f"memcells: {exc}")
+        cell_ids = {cell.id for cell in cells}
+        for cell in cells:
+            cell_events = []
+            for event_id in cell.event_ids:
+                event = events_by_key.get((cell.session_id, event_id))
+                if event is None:
+                    issues.append(f"{cell.id}: missing event {cell.session_id}:{event_id}")
+                else:
+                    cell_events.append(event)
+            if len(cell_events) == len(cell.event_ids) and self._hash_events(cell_events) != cell.content_hash:
+                issues.append(f"{cell.id}: content changed after boundary was closed")
         for note in notes:
             unknown = set(note.evidence) - event_ids
             if unknown:
                 issues.append(f"{note.id}: unknown evidence {sorted(unknown)}")
+            unknown_cells = set(note.memcell_ids) - cell_ids
+            if unknown_cells:
+                issues.append(f"{note.id}: unknown MemCells {sorted(unknown_cells)}")
         return {
             "ok": not issues,
             "issues": issues,
             "notes": len(notes),
             "events": len(event_ids),
+            "memcells": len(cells),
             "index_lines": len(index_text.splitlines()),
             "index_bytes": len(index_text.encode("utf-8")),
         }

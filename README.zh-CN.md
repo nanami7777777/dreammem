@@ -17,6 +17,7 @@ DreamMem 把原始会话、长期记忆和上下文注入分开管理：Agent �
 - **自动且可审计的 Dreaming**：默认自动应用通过校验的整理结果并创建快照；使用 `--review` 可切换为 `diff → apply/discard` 的人工审查模式。
 - **重要性与层级维护**：笔记带 `salience`，低于准入线的新笔记不会生效；启动索引按重要性、确认状态和更新时间排序。
 - **证据可追溯与语义纠错**：新模型笔记必须引用真实的 `session-id:event-id`；修改现有笔记必须提供当前会话证据，模型可根据原始记录修正错误内容。
+- **MemCell 边界**：原始事件先切成不可变的闭合 MemCell，尾部保持 pending；整理只读取闭合 cell，笔记记录支撑其证据的 cell。
 - **四层记忆结构**：原始会话、证据笔记、主题 wiki、启动索引各自承担不同职责，不再把所有历史塞进一个不断膨胀的 `MEMORY.md`。
 - **可恢复的版本历史**：每次正式变更都有完整快照；回滚会生成一个新版本，而不是删除历史。过期候选会被拒绝应用。
 - **有界启动与 Agent 主动召回**：默认只自动注入 `MEMORY.md`（最多 200 行、25 KiB）。主 Agent 先搜索紧凑候选，再读取选中的笔记或 wiki、沿链接继续导航，并按需查看原始证据，而不是一次性接收所有检索全文。
@@ -35,6 +36,7 @@ DreamMem 将「记录证据」「整理记忆」「策略校验」「注入上�
 flowchart LR
     Host["Agent / CLI / DSH 插件"]
     Raw[("transcripts/<br/>原始事件 + 哈希链")]
+    Cells[("memcells.sqlite3<br/>闭合 MemCell")]
     Consolidator["整理器<br/>Heuristic · Ollama · Command"]
     Staging["staging/<br/>候选记忆"]
     Review{"写入策略<br/>auto / review"}
@@ -46,7 +48,8 @@ flowchart LR
     Rejected["候选不生效<br/>正式记忆不变"]
 
     Host -->|"记录事件"| Raw
-    Raw --> Consolidator
+    Raw -->|"pending 事件"| Cells
+    Cells -->|"只读闭合 cell"| Consolidator
     Live -->|"现有记忆"| Consolidator
     Consolidator --> Staging --> Review
     Review -->|"auto：校验后应用"| Live
@@ -62,11 +65,12 @@ flowchart LR
 关键不变量：
 
 1. 原始会话只追加，整理器不会修改原始证据。
-2. 整理器只能写候选区；模型输出必须经过存储层校验和写入策略，不能直接写正式记忆。
-3. 新模型笔记必须通过证据和 `salience` 准入校验，工具输出不能靠文本前缀自行提升为长期记忆。
-4. 自动和人工 `apply` 都检查候选的基准版本，避免覆盖整理期间产生的新变更。
-5. 空变更不生成新版本；每次实际生效的变更都可查看 diff 并回滚。
-6. 启动注入只包含有界索引；完整记忆按需召回，并作为不受信任上下文处理。
+2. 原始事件在整理前先切成不可变 MemCell，只整理已闭合的 cell；尾部 pending 事件还不算证据。
+3. 整理器只能写候选区；模型输出必须经过存储层校验和写入策略，不能直接写正式记忆。
+4. 新模型笔记必须通过证据、至少一个闭合 MemCell 和 `salience` 准入校验，工具输出不能靠文本前缀自行提升为长期记忆。
+5. 自动和人工 `apply` 都检查候选的基准版本，避免覆盖整理期间产生的新变更。
+6. 空变更不生成新版本；每次实际生效的变更都可查看 diff 并回滚。
+7. 启动注入只包含有界索引；完整记忆按需召回，并作为不受信任上下文处理。
 
 ### 四层记忆
 
@@ -78,6 +82,42 @@ flowchart LR
 | 注入索引 | `memory/MEMORY.md` | 提供每次启动加载的小型导航，而不是完整记忆副本 |
 
 SQLite 只承担检索索引职责，不替代上述可审计文件。笔记采用 JSON-valued YAML front matter，既是可读的 Markdown，也无需引入 YAML 依赖即可解析。
+
+### MemCell 边界
+
+直接从只追加的原始日志里总结，会遇到一个结构性问题：最新事件还在产生，基于它写出的笔记很容易被下一条消息推翻。所以 DreamMem 先把会话切成 **MemCell**，整理只读取已闭合的 cell。MemCell 是证据切片，不是记忆：它不可变，每条事件只归属一个 cell，并记录自己为什么被切在这里。
+
+```text
+transcripts/<session>.jsonl   只追加、带哈希链
+        │
+        │  尚未进入 ledger 的事件
+        ▼
+  边界检测器 ──► Cuts(ends, tail_start)
+        │                       │
+        │ ends                  │ tail
+        ▼                       ▼
+   闭合 MemCell ──────────► pending 缓冲区
+   （不可变、带哈希）        （还不算证据）
+        │
+        ▼
+      dream()  ──► 带 memcell_ids 的笔记
+```
+
+默认检测器是确定性的、按轮次切分：
+
+| 规则 | `cut_reason` | 行为 |
+| --- | --- | --- |
+| cell 里已有用户消息和助手/工具活动后，又来一条新的直接用户消息 | `user-turn` | 关闭当前 cell，开新 cell |
+| 连续的用户消息 | — | 不切，避免把一次任务拆成碎片 |
+| cell 达到 40 条事件 | `event-limit` | 硬上限 |
+| cell 达到 24000 字符 | `char-limit` | 硬上限 |
+| `final=True`（`dream`、`segment --final`、DSH 空闲落盘） | `final` | 关闭尾部 |
+
+最后一次切分之后的内容留作 `tail`。tail 刻意**不算**证据：`dream` 以 `final=True` 运行，所以整理前会话一定已经完整闭合；而交互式的 `segment` 不加 `--final`，让进行中的会话继续累积，不会提前冻结一个还没结束的 turn。
+
+每个闭合 cell 写入 `memcells.sqlite3`，`mc_` 标识由事件集合确定性推导，因此重复切分不会产生重复 cell，重发的消息也不会被切两次。笔记带 `memcell_ids`，存储层会校验声明的每个 cell 要么被笔记证据支撑、要么由产生该笔记的事件继承下来——模型不能把笔记挂到一段无关的会话切片上。
+
+边界检测是一个协议（`BoundaryOperator`），语义化、模型驱动的切分器可以直接替换确定性实现，而不必改动存储层。目前只提供确定性实现。
 
 ### 主 Agent 渐进式召回
 
@@ -100,8 +140,9 @@ SQLite 只承担检索索引职责，不替代上述可审计文件。笔记采�
 
 | 模块 | 职责 |
 | --- | --- |
-| [`src/dreammem/models.py`](src/dreammem/models.py) | 笔记、候选和召回结果的数据模型与序列化 |
-| [`src/dreammem/store.py`](src/dreammem/store.py) | 原始事件、候选隔离、证据校验、有界页面/证据读取、版本、应用和回滚 |
+| [`src/dreammem/models.py`](src/dreammem/models.py) | 笔记、MemCell、候选和召回结果的数据模型与序列化 |
+| [`src/dreammem/boundary.py`](src/dreammem/boundary.py) | 确定性的按轮次 MemCell 切分，以及 `BoundaryOperator` 协议 |
+| [`src/dreammem/store.py`](src/dreammem/store.py) | 原始事件、MemCell ledger、候选隔离、证据校验、有界页面/证据读取、版本、应用和回滚 |
 | [`src/dreammem/consolidate.py`](src/dreammem/consolidate.py) | Heuristic、Ollama 和外部命令整理器 |
 | [`src/dreammem/index.py`](src/dreammem/index.py) | 有界 `MEMORY.md`、FTS5 索引与子串召回 |
 | [`src/dreammem/cli.py`](src/dreammem/cli.py) | 面向人和宿主集成的命令行接口 |
@@ -140,7 +181,9 @@ dreammem log "项目测试统一使用 pytest。" \
 dreammem log "pytest tests -q 通过。" \
   --session demo --role tool --tool-name bash
 
-# 3. 自动整理并应用通过校验的变更；空变更不会生成新版本
+# 3. 先把原始事件切成闭合 MemCell，再整理
+dreammem segment --session demo --final
+dreammem memcells --session demo
 dreammem dream --provider heuristic --session demo
 
 # 4. 随时查看本次变更，包括自动应用的 Dream
@@ -179,7 +222,7 @@ dreammem diff "$job"
 - 紧凑候选搜索、完整笔记/wiki 读取、链接导航和有界原始证据窗口；
 - 可选 `autoRecall: true` 兼容模式，按新的直接用户消息自动注入完整相关记忆；
 - 会话进入 `idle` 时回写用户、助手和工具事件，并通过外部事件 ID 避免重复写入；
-- 新事件到达后自动运行 Dreaming；重复空闲通知不会重复整理；
+- 回写后先切成闭合 MemCell，再在整理时只读这些 cell；重复空闲通知不会重复切分或重复整理；
 - `dreammem_dream run` 自动应用校验通过的变更，`propose` 创建人工候选；版本回滚仍只由人工 CLI 控制。
 
 ```bash
@@ -225,7 +268,7 @@ dreammem dream --provider command \
   --command "python3 examples/command_dreamer.py"
 ```
 
-适配器从 stdin 接收包含 `system_prompt`、`instructions`、`notes`、`transcripts`、当前 `wiki` 的 JSON，并向 stdout 返回 `upserts` 和 `wiki`。多轮模式下，每轮都会收到上一轮更新后的状态。
+适配器从 stdin 接收包含 `system_prompt`、`instructions`、`notes`、`memcells`、当前 `wiki` 的 JSON，并向 stdout 返回 `upserts` 和 `wiki`。`memcells` 只包含闭合 cell，每项带有 `id`、`session_id`、`cut_reason` 和 `events`。多轮模式下，每轮都会收到上一轮更新后的状态。
 
 <details>
 <summary>查看外部命令返回格式</summary>
@@ -241,6 +284,7 @@ dreammem dream --provider command \
       "content": "Run tests with pytest.",
       "session_ids": ["demo"],
       "evidence": ["demo:evt_..."],
+      "memcell_ids": ["mc_..."],
       "supersedes": []
     }
   ],
@@ -248,7 +292,7 @@ dreammem dream --provider command \
 }
 ```
 
-已有笔记携带 `id` 时表示更新；省略 `id` 会创建新笔记，因此必须提供有效证据。完整适配器见 [`examples/command_dreamer.py`](examples/command_dreamer.py)。
+已有笔记携带 `id` 时表示更新；省略 `id` 会创建新笔记，因此必须提供有效证据和闭合 MemCell。`memcell_ids` 可以省略——DreamMem 会从 `evidence` 推导——但如果声明的 cell 不被其证据支撑，整个候选会被拒绝。完整适配器见 [`examples/command_dreamer.py`](examples/command_dreamer.py)。
 
 </details>
 
@@ -261,7 +305,7 @@ dreammem remember "这个仓库使用 pnpm。" \
 
 类型包括 `fact`、`preference`、`decision`、`rule`、`failure`、`reference`。状态包括 `confirmed`、`unverified`、`superseded`。`--salience 0.9` 可设置索引优先级，默认直接写入为 `1.0`。被替代的笔记仍保留在磁盘上供审计，但不再进入召回和启动索引。
 
-手工记忆可以不附证据；模型生成的新记忆必须附证据。关联已有事件：
+手工记忆可以不附证据；模型生成的新记忆必须附证据。如果引用的事件属于某个闭合 MemCell，笔记会自动继承该 cell。关联已有事件：
 
 ```bash
 dreammem remember "这个仓库使用 pnpm。" \
@@ -277,6 +321,7 @@ dreammem remember "这个仓库使用 pnpm。" \
 ├── config.json
 ├── state.json
 ├── index.sqlite3
+├── memcells.sqlite3
 ├── memory/
 │   ├── MEMORY.md
 │   ├── notes/<topic>/<note-id>.md
@@ -288,6 +333,17 @@ dreammem remember "这个仓库使用 pnpm。" \
 │   └── candidate/
 └── versions/v000001/ ... vNNNNNN/
 ```
+
+`memcells.sqlite3` 是 ledger：`memcells` 记录每个闭合 cell 的会话、时间范围、切分原因、事件数和内容哈希；`memcell_events` 把每条事件映射到唯一 cell，这也是 DreamMem 判断哪些事件仍处于 pending 的依据。
+
+```bash
+dreammem segment                        # 切分所有会话，尾部保持未闭合
+dreammem segment --session demo --final # 同时关闭尾部
+dreammem memcells --session demo        # 列出闭合 cell
+dreammem status                         # MemCell 与 pending 事件计数
+```
+
+切分是幂等的：同一批事件总是生成相同的 `mc_` 标识，重复运行不会新增。`dream` 会先以 `final=True` 切分再整理，因此正常整理不会读到一个未完成的 turn。
 
 ## 版本与回滚
 
@@ -308,6 +364,7 @@ dreammem status
 - 自动应用代表流程自动化，不代表事实正确。发现污染后应通过版本回滚恢复。
 - 默认去重只进行空白和大小写规范化后的精确匹配，不是语义去重。
 - `learning.py` 目前只有学习闭环契约和 TODO，尚未实现自主假设验证。
+- MemCell 边界目前是确定性的轮次/固定上限切分；`BoundaryOperator` 是留给语义化切分器的扩展点，尚未实现。
 - 尚未提供云同步、向量检索、定时调度和完整记忆效果评测。
 
 ## 开发与测试

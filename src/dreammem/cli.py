@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import __version__
-from .models import KINDS
+from .models import KINDS, slugify
 from .store import DreamMemError, Store
 
 
@@ -45,6 +45,15 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--kind", choices=KINDS, default="", help="kind hint for heuristic dreaming")
     log.add_argument("--tag", action="append", default=[], help="tag hint; repeatable")
     log.add_argument("--external-id", default="", help="idempotency key supplied by a host integration")
+
+    segment = commands.add_parser("segment", help="cut pending transcript events into closed MemCells")
+    segment.add_argument("--session", action="append", default=[], help="session to segment; repeatable; default is all")
+    segment.add_argument("--final", action="store_true", help="close the trailing cell (flush)")
+    segment.add_argument("--json", action="store_true")
+
+    memcells = commands.add_parser("memcells", help="list closed MemCells")
+    memcells.add_argument("--session", action="append", default=[], help="filter by session; repeatable")
+    memcells.add_argument("--json", action="store_true")
 
     remember = commands.add_parser("remember", help="write a durable memory note")
     remember.add_argument("content")
@@ -126,6 +135,50 @@ def _run(args: argparse.Namespace) -> int:
             tool_name=args.tool_name, metadata=metadata, external_id=args.external_id,
         )
         _print_json(event)
+    elif command == "segment":
+        sessions = (
+            [slugify(session_id) for session_id in args.session]
+            if args.session
+            else [path.stem for path in sorted(store.transcripts.glob("*.jsonl"))]
+        )
+        if not sessions:
+            raise DreamMemError("no transcripts to segment")
+        created = []
+        session_stats = []
+        for session_id in sessions:
+            before = store.pending_event_count(session_id)
+            cells = store.segment_session(session_id, final=args.final)
+            created.extend(cells)
+            session_stats.append({
+                "session_id": session_id,
+                "created": len(cells),
+                "pending_before": before,
+                "pending_after": store.pending_event_count(session_id),
+                "final": args.final,
+            })
+        if args.json:
+            _print_json({
+                "cells": [cell.to_dict() for cell in created],
+                "sessions": session_stats,
+            })
+        else:
+            for cell in created:
+                print(f"{cell.id}\t{cell.session_id}\t{len(cell.event_ids)} events\t{cell.cut_reason}")
+            for item in session_stats:
+                print(
+                    f"{item['session_id']}: {item['created']} closed, "
+                    f"{item['pending_after']} pending"
+                )
+    elif command == "memcells":
+        cells = store.list_memcells(args.session or None)
+        if args.json:
+            _print_json([cell.to_dict() for cell in cells])
+        else:
+            for cell in cells:
+                print(
+                    f"{cell.id}\t{cell.session_id}\t{len(cell.event_ids)} events\t"
+                    f"{cell.cut_reason}\t{cell.started_at}"
+                )
     elif command == "remember":
         note = store.remember(
             args.content, kind=args.kind, topic=args.topic, status=args.status,

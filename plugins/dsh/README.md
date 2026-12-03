@@ -14,7 +14,7 @@
 | `dreammem_remember` 工具 | 保存长期记忆；先写一条工具来源事件，再把它作为笔记证据 |
 | `dreammem_dream` 工具 | `run` 自动应用校验通过的变更；`propose` 创建人工候选；另支持 `diff`、`discard` |
 | `agent/pre-step` | 默认每会话只注入一次 `MEMORY.md` 和主动召回指引；可选启用旧的全文自动召回 |
-| `agent/status = idle` | 回写用户、助手、工具调用和工具结果，外部事件 ID 保证幂等；新事件到达后自动整理 |
+| `agent/status = idle` | 回写用户、助手、工具调用和工具结果，外部事件 ID 保证幂等；新事件到达后切分 MemCell 并自动整理 |
 
 **不提供独立的 Agent `apply` 或 `rollback` 工具。** 自动应用必须经过 DreamMem 的证据、准入和基准版本校验并生成快照；`rollback` 始终只通过人工 CLI 执行。
 
@@ -129,6 +129,20 @@ dreamProvider: ollama
 dreamModel: <本地模型名>
 ```
 
+## MemCell 切分
+
+插件本身不实现切分逻辑，空闲回写后由 `dream` 在整理前完成：以 `final=True` 把当前会话切成闭合 MemCell，再只读闭合 cell 生成笔记。因此：
+
+- 会话进入 `idle` 时那一轮对话会被完整关闭，不会留下半个 turn 作为记忆依据；
+- 重复 `idle` 不会重复切分——同一批事件总是生成相同的 `mc_` 标识；
+- 记忆笔记记录 `memcell_ids`，模型不能把笔记挂到与该笔记证据无关的会话片段上。
+
+想先看切分结果再整理，可以在会话结束后手工执行：
+
+```bash
+dreammem --root <root> memcells --session <session-id>
+```
+
 ## 自动整理与人工审查
 
 默认 `autoDream: true`、`dreamReview: false`：会话出现新事件并进入 `idle` 后，插件自动整理并应用通过校验的变更。重复 `idle` 不会重复启动 Dreaming，空变更也不会生成新版本。
@@ -163,6 +177,7 @@ dreammem --root /绝对路径/project/.dreammem rollback v000003
 - 页面读取仅允许 `MEMORY.md`、`notes/**/*.md` 和 `wiki/**/*.md`，拒绝绝对路径、`..` 和逃逸根目录的符号链接；页面与证据正文均有字符预算，证据前后窗口各限制为 0～20 条。
 - `dreammem_read` 和 `dreammem_evidence` 都是只读操作，不会推进记忆 revision。
 - 自动应用只表示流程自动完成，不保证语义纠错正确；发现污染后可通过历史版本回滚。
+- 记忆只从闭合 MemCell 生成：尾部 pending 事件不参与整理，新笔记必须关联到闭合 cell，声明与证据无关的 cell 会被拒绝。
 - 工具输出不能仅因为包含“记住：”就自动提升为记忆。
 - 注入失败不会阻断 DSH 主会话；模型主动调用工具时则会收到明确错误。
 - 会话和记忆均为本地明文，请保护相应目录。
@@ -175,6 +190,6 @@ DREAMMEM_TEST_COMMAND=dreammem npm test
 npm pack . --dry-run
 ```
 
-测试使用真实 `@deepseek-ai/dsh-tools` 的 `defineTool`、模拟 DSH 生命周期和真实 DreamMem CLI，覆盖五个工具注册与执行、索引单次注入、默认主动召回、可选 eager recall、页面与链接导航、原始证据窗口、证据写入、原始会话召回、Dream 自动应用与人工候选、空闲自动整理、重复通知去重、transcript 幂等、超时与取消。
+测试使用真实 `@deepseek-ai/dsh-tools` 的 `defineTool`、模拟 DSH 生命周期和真实 DreamMem CLI，覆盖五个工具注册与执行、索引单次注入、默认主动召回、可选 eager recall、页面与链接导航、原始证据窗口、证据写入、原始会话召回、MemCell 切分后整理、Dream 自动应用与人工候选、空闲自动整理、重复通知去重、transcript 幂等、超时与取消。
 
 本仓库 CI 使用 Node.js 24 运行这些测试。若要做最后的 Web/Desktop UI 验收，请按上面的本地 `link:` 方式安装，在实际 DSH 会话中检查工具行和上下文轨迹。
