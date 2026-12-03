@@ -178,6 +178,55 @@ print(json.dumps({'upserts': [{
         self.assertIn(event["id"], raw.path)
         self.assertEqual(raw.status, "raw")
 
+    def test_agent_can_navigate_wiki_and_read_original_evidence(self) -> None:
+        self.store.log_event("demo", "before the incident")
+        target = self.store.log_event("demo", "the verified failure was a pool timeout")
+        self.store.log_event("demo", "after the incident")
+        note = self.store.remember(
+            "The database failure was a pool timeout.", kind="failure", topic="testing",
+            session_id="demo", evidence=[f"demo:{target['id']}"],
+        )
+        (self.store.wiki / "related.md").write_text("# Related\n\nRetry only after saturation checks.\n", encoding="utf-8")
+        (self.store.wiki / "testing.md").write_text(
+            f"# Testing\n\n[Failure note](../{note.path})\n\n[[related]]\n\nEvidence: demo:{target['id']}\n",
+            encoding="utf-8",
+        )
+        revision = self.store.status()["revision"]
+
+        page = self.store.read_memory("wiki/testing.md")
+        self.assertEqual(page["kind"], "wiki")
+        self.assertEqual(page["links"], [note.path, "wiki/related.md"])
+        self.assertEqual(page["evidence"], [f"demo:{target['id']}"])
+        linked_note = self.store.read_memory(page["links"][0])
+        self.assertIn("pool timeout", linked_note["content"])
+        self.assertEqual(self.store.read_memory("wiki/related.md")["kind"], "wiki")
+
+        for reference in (f"demo:{target['id']}", f"transcripts/demo.jsonl#{target['id']}"):
+            window = self.store.read_evidence(reference, before=1, after=1)
+            self.assertEqual(len(window["events"]), 3)
+            self.assertEqual(window["event_id"], target["id"])
+            self.assertEqual(sum(event["is_target"] for event in window["events"]), 1)
+            self.assertIn("verified failure", window["events"][1]["content"])
+        self.assertEqual(self.store.status()["revision"], revision)
+
+    def test_agent_reads_are_bounded_and_reject_unsafe_references(self) -> None:
+        event = self.store.log_event("demo", "source " + "x" * 200)
+        note = self.store.remember(
+            "x" * 300, session_id="demo", evidence=[f"demo:{event['id']}"],
+        )
+        page = self.store.read_memory(note.path, max_chars=100)
+        self.assertEqual(len(page["content"]), 100)
+        self.assertTrue(page["truncated"])
+        window = self.store.read_evidence(f"demo:{event['id']}", max_chars=100)
+        self.assertTrue(window["truncated"])
+        for path in ("../outside.md", "/etc/passwd", "transcripts/demo.jsonl"):
+            with self.assertRaises(DreamMemError):
+                self.store.read_memory(path)
+        with self.assertRaises(DreamMemError):
+            self.store.read_evidence("demo:evt_missing")
+        with self.assertRaises(DreamMemError):
+            self.store.read_evidence("transcripts/../demo.jsonl#" + event["id"])
+
     def test_model_correction_requires_evidence_and_is_auto_applied(self) -> None:
         event = self.store.log_event("demo", "The verified test command is pytest.")
         original = self.store.remember(
@@ -335,6 +384,33 @@ class CliTest(unittest.TestCase):
             with redirect_stdout(doctor_output):
                 self.assertEqual(main(["--root", root, "doctor"]), 0)
             self.assertTrue(json.loads(doctor_output.getvalue())["ok"])
+
+    def test_read_and_evidence_commands_are_machine_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "memory")
+            setup_output = io.StringIO()
+            with redirect_stdout(setup_output):
+                main(["--root", root, "init"])
+                main(["--root", root, "log", "a verified rule", "--session", "demo"])
+            setup_text = setup_output.getvalue()
+            event = json.loads(setup_text[setup_text.index("{\n"):])
+            remember_output = io.StringIO()
+            with redirect_stdout(remember_output):
+                main([
+                    "--root", root, "remember", "Use the verified rule", "--session", "demo",
+                    "--evidence", f"demo:{event['id']}", "--json",
+                ])
+            note = json.loads(remember_output.getvalue())
+            read_output = io.StringIO()
+            with redirect_stdout(read_output):
+                self.assertEqual(main(["--root", root, "read", note["path"], "--json"]), 0)
+            self.assertEqual(json.loads(read_output.getvalue())["evidence"], [f"demo:{event['id']}"])
+            evidence_output = io.StringIO()
+            with redirect_stdout(evidence_output):
+                self.assertEqual(main([
+                    "--root", root, "evidence", f"demo:{event['id']}", "--json",
+                ]), 0)
+            self.assertEqual(json.loads(evidence_output.getvalue())["event_id"], event["id"])
 
 
 if __name__ == "__main__":

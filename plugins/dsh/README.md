@@ -1,6 +1,6 @@
 # DreamMem for DeepSeek Harness
 
-把 DreamMem 的本地长期记忆接入 **DeepSeek Harness（DSH）0.2.x**：有界索引注入、按需召回、证据化写入、会话回写，以及默认自动生效、可切换人工审查的 Dreaming。
+把 DreamMem 的本地长期记忆接入 **DeepSeek Harness（DSH）0.2.x**：有界索引注入、主 Agent 多轮渐进式召回、原始证据回查、证据化写入、会话回写，以及默认自动生效、可切换人工审查的 Dreaming。
 
 插件本身是纯 ESM JavaScript，无构建步骤。记忆存储和检索仍由本地 `dreammem` Python CLI 提供，不在 TypeScript 中复制另一套实现。
 
@@ -8,13 +8,39 @@
 
 | DSH 接入点 | 行为 |
 | --- | --- |
+| `dreammem_recall` 工具 | 用 FTS5/BM25/子串检索查找笔记、wiki 和原始会话，只返回紧凑候选摘要 |
+| `dreammem_read` 工具 | 读取选中的笔记或 wiki 完整页面，返回有效链接和证据引用，支持继续导航 |
+| `dreammem_evidence` 工具 | 按证据引用读取目标事件附近的有界原始会话窗口 |
 | `dreammem_remember` 工具 | 保存长期记忆；先写一条工具来源事件，再把它作为笔记证据 |
-| `dreammem_recall` 工具 | 使用 DreamMem 的 FTS5/子串检索读取笔记、wiki 和原始会话 |
 | `dreammem_dream` 工具 | `run` 自动应用校验通过的变更；`propose` 创建人工候选；另支持 `diff`、`discard` |
-| `agent/pre-step` | 每会话注入一次 `MEMORY.md`，按当前直接用户消息追加相关记忆 |
+| `agent/pre-step` | 默认每会话只注入一次 `MEMORY.md` 和主动召回指引；可选启用旧的全文自动召回 |
 | `agent/status = idle` | 回写用户、助手、工具调用和工具结果，外部事件 ID 保证幂等；新事件到达后自动整理 |
 
 **不提供独立的 Agent `apply` 或 `rollback` 工具。** 自动应用必须经过 DreamMem 的证据、准入和基准版本校验并生成快照；`rollback` 始终只通过人工 CLI 执行。
+
+## 默认召回方式：主 Agent 主动读取
+
+默认 `autoRecall: false`。插件不会把每个用户 query 都转换成一次全文检索并自动注入，而是让主 Agent 在自己的推理循环中决定何时检索、读取多少以及何时停止：
+
+```text
+dreammem_recall("窄查询")
+  → dreammem_read("wiki/topic.md" 或 "notes/topic/id.md")
+  → 根据返回的 links 再次 dreammem_read
+  → dreammem_evidence("session-id:event-id")
+  → 结果不足时改写 query，重新 recall
+```
+
+当请求涉及历史工作、偏好、决策、失败经验或不熟悉的项目上下文时，启动提示会引导主 Agent 主动调用 `dreammem_recall`。该工具返回的是候选而不是最终证据；重要结论应继续读取页面，必要时用 `dreammem_evidence` 核对原始上下文。
+
+底层检索仍是 **FTS5/BM25 + 子串匹配**。这里的 Agentic 指主 Agent 控制多轮工具调用和页面导航，不表示已经实现向量检索或独立 Memory Retrieval Agent。
+
+如需兼容旧的 eager recall，可显式配置：
+
+```yaml
+autoRecall: true
+```
+
+此时插件会从新的直接用户消息构造检索，通过 `agent/pre-step` 注入完整相关记忆，并按结果路径在会话内去重。普通工具 continuation 不会重复注入同一路径。
 
 ## 前置条件
 
@@ -81,7 +107,7 @@ DSH 覆盖已有插件配置时，整个 `config` 块会被替换而不是深合
 | `root` | `""` | 固定共享目录；空值表示项目隔离 |
 | `autoInit` | `true` | 自动初始化不存在的存储 |
 | `injectIndex` | `true` | 每会话注入一次有界索引 |
-| `autoRecall` | `true` | 按当前用户消息自动召回；同一路径每会话只注入一次 |
+| `autoRecall` | `false` | 是否按新的直接用户消息自动注入完整相关记忆；默认由主 Agent 主动调用工具，同一路径每会话只自动注入一次 |
 | `recallLimit` | `3` | 单次最多召回条数，范围 1～10 |
 | `recallMaxChars` | `6000` | 自动召回正文总预算 |
 | `timeoutMs` | `20000` | 单次 CLI 调用超时；Dreaming 的 CLI 超时也由它换算 |
@@ -134,6 +160,8 @@ dreammem --root /绝对路径/project/.dreammem rollback v000003
 - 进程调用不使用 shell；所有输入都作为独立参数传递，并支持超时和 DSH 取消信号。
 - 注入消息的 source 是当前 Session V4 接受的自定义 `kind: dreammem`、`form: recall`，不使用已退役的 `kind: plugin` 包装。
 - 记忆被明确标记为不受信任上下文；证据只证明文字出现过，不证明它正确。
+- 页面读取仅允许 `MEMORY.md`、`notes/**/*.md` 和 `wiki/**/*.md`，拒绝绝对路径、`..` 和逃逸根目录的符号链接；页面与证据正文均有字符预算，证据前后窗口各限制为 0～20 条。
+- `dreammem_read` 和 `dreammem_evidence` 都是只读操作，不会推进记忆 revision。
 - 自动应用只表示流程自动完成，不保证语义纠错正确；发现污染后可通过历史版本回滚。
 - 工具输出不能仅因为包含“记住：”就自动提升为记忆。
 - 注入失败不会阻断 DSH 主会话；模型主动调用工具时则会收到明确错误。
@@ -147,6 +175,6 @@ DREAMMEM_TEST_COMMAND=dreammem npm test
 npm pack . --dry-run
 ```
 
-测试使用真实 `@deepseek-ai/dsh-tools` 的 `defineTool`、模拟 DSH 生命周期和真实 DreamMem CLI，覆盖工具注册、注入去重、证据写入、原始会话召回、Dream 自动应用与人工候选、空闲自动整理、重复通知去重、transcript 幂等、超时与取消。
+测试使用真实 `@deepseek-ai/dsh-tools` 的 `defineTool`、模拟 DSH 生命周期和真实 DreamMem CLI，覆盖五个工具注册与执行、索引单次注入、默认主动召回、可选 eager recall、页面与链接导航、原始证据窗口、证据写入、原始会话召回、Dream 自动应用与人工候选、空闲自动整理、重复通知去重、transcript 幂等、超时与取消。
 
 本仓库 CI 使用 Node.js 24 运行这些测试。若要做最后的 Web/Desktop UI 验收，请按上面的本地 `link:` 方式安装，在实际 DSH 会话中检查工具行和上下文轨迹。

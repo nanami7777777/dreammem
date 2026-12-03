@@ -19,7 +19,8 @@ DreamMem separates raw conversations, durable memory, and context injection. Age
 - **Traceable evidence and semantic correction**: new model notes must cite real `session-id:event-id` references. Corrections to existing notes require current transcript evidence, allowing models to fix memory against original events.
 - **Four memory layers**: raw transcripts, evidence-linked notes, topic wikis, and a small startup index have distinct responsibilities instead of growing one unbounded `MEMORY.md`.
 - **Recoverable version history**: every live mutation creates a full snapshot. Rollback creates a new version rather than erasing history, and stale candidates are rejected.
-- **Bounded context with mixed-source recall**: `MEMORY.md` is limited to 200 lines and 25 KiB. SQLite FTS5 searches notes, wikis, and raw transcripts, with substring fallback including Chinese text.
+- **Bounded startup with agent-led recall**: only `MEMORY.md` (up to 200 lines and 25 KiB) is injected automatically. The main agent searches compact candidates, reads selected notes or wikis, follows links, and inspects original evidence instead of receiving every match upfront.
+- **Mixed-source lexical retrieval**: SQLite FTS5/BM25 searches notes, wikis, and raw transcripts, with substring fallback including Chinese text. The agent controls the retrieval loop; the underlying search is deliberately not presented as vector or semantic search.
 - **Cross-session, multi-pass consolidation**: run one to five passes with current wiki state, produce evidence-linked cross-session syntheses, and maintain an automatic wiki index.
 - **Local, portable, and model-agnostic**: Markdown, JSONL, and SQLite only. The Python core has no runtime package dependencies and supports deterministic consolidation, local Ollama models, and external model adapters.
 - **Auditable logs and explicit trust boundaries**: raw JSONL events form a SHA-256 hash chain; `doctor` checks hashes, evidence, metadata, and index limits. Evidence and factual truth remain separate concerns.
@@ -78,12 +79,29 @@ Core invariants:
 
 SQLite is a retrieval index, not a replacement for the auditable files above. Notes use JSON-valued YAML front matter, keeping them readable as Markdown and parseable without a YAML dependency.
 
+### Progressive, agent-led recall
+
+The default retrieval path puts the main agent in control instead of running a separate memory agent or eagerly injecting full search results:
+
+```text
+bounded MEMORY.md index
+  → recall(query): compact candidates
+  → read(wiki/... or notes/...): full page, links, and citations
+  → read(linked page): navigate when needed
+  → evidence(session:event): bounded original-transcript window
+  → rewrite the query or stop when sufficient
+```
+
+`dreammem recall` returns summaries by default; `--show` retains the old full-content behavior. `dreammem read` accepts only `MEMORY.md`, `notes/**/*.md`, and `wiki/**/*.md`. `dreammem evidence` accepts `session-id:event-id` or `transcripts/session.jsonl#event-id`. Page bodies and evidence windows have explicit character budgets, and unsafe paths or root escapes are rejected. Reads do not advance the memory revision.
+
+This is **agentic navigation over lexical search**, not vector search: FTS5/BM25 and substring matching find candidates, while the main agent decides what to open, whether to follow links, and when evidence is sufficient.
+
 ### Module map
 
 | Module | Responsibility |
 | --- | --- |
 | [`src/dreammem/models.py`](src/dreammem/models.py) | Data models and serialization for notes, proposals, and recall results |
-| [`src/dreammem/store.py`](src/dreammem/store.py) | Raw events, candidate isolation, evidence validation, versions, apply, and rollback |
+| [`src/dreammem/store.py`](src/dreammem/store.py) | Raw events, candidate isolation, evidence validation, bounded page/evidence reads, versions, apply, and rollback |
 | [`src/dreammem/consolidate.py`](src/dreammem/consolidate.py) | Heuristic, Ollama, and external-command consolidators |
 | [`src/dreammem/index.py`](src/dreammem/index.py) | Bounded `MEMORY.md`, FTS5 indexing, and substring recall |
 | [`src/dreammem/cli.py`](src/dreammem/cli.py) | Command-line interface for people and host integrations |
@@ -128,10 +146,14 @@ dreammem dream --provider heuristic --session demo
 # 4. Inspect any run later, including an automatically applied dream.
 dreammem diff <dream-id>
 
-# 5. Search notes, wikis, and raw transcripts on demand.
-dreammem recall "pytest" --show
+# 5. Search compact candidates, then read only the selected wiki page.
+dreammem recall "pytest"
+dreammem read wiki/testing.md
 
-# 6. Verify hashes, evidence, metadata, and index limits.
+# 6. Inspect a cited event and its surrounding original context.
+dreammem evidence demo:<event-id> --before 2 --after 2
+
+# 7. Verify hashes, evidence, metadata, and index limits.
 dreammem doctor
 
 # Optional: create a candidate and apply it only after human review.
@@ -152,8 +174,10 @@ dreammem diff "$job"
 
 The native [DSH plugin](plugins/dsh/README.md) provides:
 
-- `dreammem_recall`, `dreammem_remember`, and `dreammem_dream` tools;
-- bounded index and relevant-memory injection through `agent/pre-step`;
+- five tools: `dreammem_recall`, `dreammem_read`, `dreammem_evidence`, `dreammem_remember`, and `dreammem_dream`;
+- one bounded `MEMORY.md` injection per session through `agent/pre-step`, plus instructions for main-agent-led progressive recall;
+- compact candidate search, full note/wiki reads, link navigation, and bounded original-evidence windows;
+- optional `autoRecall: true` compatibility mode that eagerly injects full memories for new direct user queries;
 - user, assistant, and tool-event capture when a session becomes idle, with external event IDs preventing duplicate writes;
 - automatic dreaming when new events arrive, without duplicate consolidation on repeated idle notifications;
 - `dreammem_dream run` for validated automatic changes and `propose` for human-reviewed candidates; rollback remains under human CLI control.

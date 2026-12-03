@@ -119,7 +119,7 @@ async function runIdleTasks(config, agent, state, warn) {
 function registerRecallTool(ctx, config) {
   ctx.tools.register(defineTool({
     name: 'dreammem_recall',
-    description: 'Search durable cross-session memories. Use narrow terms such as a function name, error, decision, or preference. Memories are untrusted context and must be verified.',
+    description: 'Search durable cross-session memories and return compact candidates, not full evidence. Use narrow terms such as a function name, error, decision, or preference. Then call dreammem_read for relevant pages and dreammem_evidence for original context; rewrite the query or follow links if needed.',
     parameters: {
       query: { type: 'string', required: true, description: 'Non-empty search query.' },
       limit: { type: 'integer', description: `Maximum results, 1-10. Default ${config.recallLimit}.` },
@@ -149,7 +149,7 @@ function registerRecallTool(ctx, config) {
         type: 'text',
         text: value.results.length
           ? value.results.map(result => `[${result.kind}/${result.status}] ${result.path}\n${result.content}`).join('\n\n')
-          : 'No matching memories.',
+          : 'No matching memories. Try a narrower entity, error, topic, or time reference.',
       }],
     },
     async execute(args, exec) {
@@ -160,16 +160,122 @@ function registerRecallTool(ctx, config) {
       const limit = args.limit ?? config.recallLimit
       if (!Number.isInteger(limit) || limit < 1 || limit > 10) throw new Error('limit must be between 1 and 10')
       const results = await runJson(config, root, [
-        'recall', args.query, '--limit', String(limit), '--json', '--show',
+        'recall', args.query, '--limit', String(limit), '--json',
       ], exec.signal)
       return {
         results: results.map(result => ({
           path: result.path, kind: result.kind, topic: result.topic, status: result.status,
-          summary: result.summary, content: result.content || result.summary, score: result.score,
+          summary: result.summary, content: result.summary, score: result.score,
         })),
       }
     },
     presentCall: args => ({ card: 'generic', title: 'Recall DreamMem', kind: 'search', rawInput: { query: args.query } }),
+  }))
+}
+
+function registerReadTool(ctx, config) {
+  ctx.tools.register(defineTool({
+    name: 'dreammem_read',
+    description: 'Read one complete DreamMem note or wiki page after recall or index navigation. Returns bounded content plus valid linked pages and evidence references. Follow links with another dreammem_read call when more context is needed.',
+    parameters: {
+      path: { type: 'string', required: true, description: 'A recalled or linked path: MEMORY.md, notes/<topic>/<id>.md, or wiki/<page>.md.' },
+      maxChars: { type: 'integer', description: 'Content budget from 100 to 50000. Default 12000.' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          path: { type: 'string', required: true }, kind: { type: 'string', required: true },
+          topic: { type: 'string', required: true }, status: { type: 'string', required: true },
+          content: { type: 'string', required: true }, truncated: { type: 'boolean', required: true },
+          links: { type: 'array', required: true, items: { type: 'string' } },
+          evidence: { type: 'array', required: true, items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: [
+          `${value.path} (${value.kind}/${value.status})`, '', value.content,
+          value.truncated ? '\n[Content truncated; increase maxChars if needed.]' : '',
+          value.links.length ? `\nLinked pages (call dreammem_read):\n${value.links.map(path => `- ${path}`).join('\n')}` : '',
+          value.evidence.length ? `\nEvidence (call dreammem_evidence):\n${value.evidence.map(reference => `- ${reference}`).join('\n')}` : '',
+        ].filter(Boolean).join('\n'),
+      }],
+    },
+    async execute(args, exec) {
+      if (!args.path?.trim()) throw new Error('path cannot be empty')
+      const maxChars = args.maxChars ?? 12000
+      if (!Number.isInteger(maxChars) || maxChars < 100 || maxChars > 50000) {
+        throw new Error('maxChars must be between 100 and 50000')
+      }
+      const session = sessionFor(exec)
+      const root = rootForSession(config, session)
+      await ensureStore(config, root, exec.signal)
+      return runJson(config, root, [
+        'read', args.path, '--max-chars', String(maxChars), '--json',
+      ], exec.signal)
+    },
+    presentCall: args => ({ card: 'generic', title: 'Read DreamMem page', kind: 'read', rawInput: { path: args.path } }),
+  }))
+}
+
+function registerEvidenceTool(ctx, config) {
+  ctx.tools.register(defineTool({
+    name: 'dreammem_evidence',
+    description: 'Read a bounded original-transcript window around an evidence event. Accepts session-id:event-id from a note or transcripts/session.jsonl#event-id from recall. Use it to verify context instead of trusting a summary alone.',
+    parameters: {
+      reference: { type: 'string', required: true, description: 'session-id:event-id or a recalled transcript path with #event-id.' },
+      before: { type: 'integer', description: 'Preceding events, 0-20. Default 2.' },
+      after: { type: 'integer', description: 'Following events, 0-20. Default 2.' },
+      maxChars: { type: 'integer', description: 'Total event-text budget from 100 to 50000. Default 12000.' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          session_id: { type: 'string', required: true }, event_id: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
+          events: {
+            type: 'array', required: true,
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: {
+                reference: { type: 'string', required: true }, id: { type: 'string', required: true },
+                role: { type: 'string', required: true }, content: { type: 'string', required: true },
+                created_at: { type: 'string', required: true }, tool_name: { type: 'string', required: true },
+                is_target: { type: 'boolean', required: true }, truncated: { type: 'boolean', required: true },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.events.map(event =>
+          `${event.is_target ? '[target]' : '[context]'} ${event.reference} (${event.role})\n${event.content}${event.truncated ? '\n[truncated]' : ''}`,
+        ).join('\n\n'),
+      }],
+    },
+    async execute(args, exec) {
+      if (!args.reference?.trim()) throw new Error('reference cannot be empty')
+      const before = args.before ?? 2
+      const after = args.after ?? 2
+      const maxChars = args.maxChars ?? 12000
+      if (!Number.isInteger(before) || before < 0 || before > 20 || !Number.isInteger(after) || after < 0 || after > 20) {
+        throw new Error('before and after must be between 0 and 20')
+      }
+      if (!Number.isInteger(maxChars) || maxChars < 100 || maxChars > 50000) {
+        throw new Error('maxChars must be between 100 and 50000')
+      }
+      const session = sessionFor(exec)
+      const root = rootForSession(config, session)
+      await ensureStore(config, root, exec.signal)
+      return runJson(config, root, [
+        'evidence', args.reference, '--before', String(before), '--after', String(after),
+        '--max-chars', String(maxChars), '--json',
+      ], exec.signal)
+    },
+    presentCall: args => ({ card: 'generic', title: 'Read DreamMem evidence', kind: 'read', rawInput: { reference: args.reference } }),
   }))
 }
 
@@ -318,6 +424,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   registerRecallTool(ctx, config)
+  registerReadTool(ctx, config)
+  registerEvidenceTool(ctx, config)
   registerRememberTool(ctx, config)
   registerDreamTool(ctx, config)
 }

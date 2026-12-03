@@ -63,6 +63,18 @@ def build_parser() -> argparse.ArgumentParser:
     recall.add_argument("--json", action="store_true")
     recall.add_argument("--show", action="store_true", help="include complete content")
 
+    read_page = commands.add_parser("read", help="read one memory page with navigable links and evidence")
+    read_page.add_argument("path", help="MEMORY.md, notes/<topic>/<id>.md, or wiki/<page>.md")
+    read_page.add_argument("--max-chars", type=int, default=12000)
+    read_page.add_argument("--json", action="store_true")
+
+    evidence = commands.add_parser("evidence", help="read a bounded transcript window around an evidence event")
+    evidence.add_argument("reference", help="session-id:event-id or transcripts/session.jsonl#event-id")
+    evidence.add_argument("--before", type=int, default=2)
+    evidence.add_argument("--after", type=int, default=2)
+    evidence.add_argument("--max-chars", type=int, default=12000)
+    evidence.add_argument("--json", action="store_true")
+
     list_notes = commands.add_parser("notes", help="list memory notes")
     list_notes.add_argument("--all", action="store_true", help="include superseded notes")
     list_notes.add_argument("--json", action="store_true")
@@ -135,6 +147,35 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"  {result.to_dict()['summary']}")
                 if args.show:
                     print(f"\n{result.content}\n")
+    elif command == "read":
+        page = store.read_memory(args.path, max_chars=args.max_chars)
+        if args.json:
+            _print_json(page)
+        else:
+            print(page["content"])
+            if page["truncated"]:
+                print("\n[truncated]")
+            if page["links"]:
+                print("\nLinks:")
+                for link in page["links"]:
+                    print(f"- {link}")
+            if page["evidence"]:
+                print("\nEvidence:")
+                for reference in page["evidence"]:
+                    print(f"- {reference}")
+    elif command == "evidence":
+        window = store.read_evidence(
+            args.reference, before=args.before, after=args.after, max_chars=args.max_chars,
+        )
+        if args.json:
+            _print_json(window)
+        else:
+            for event in window["events"]:
+                marker = "*" if event["is_target"] else "-"
+                print(f"{marker} {event['reference']} [{event['role']}]")
+                print(event["content"])
+                if event["truncated"]:
+                    print("[truncated]")
     elif command == "notes":
         notes = store.list_notes(include_superseded=args.all)
         if args.json:

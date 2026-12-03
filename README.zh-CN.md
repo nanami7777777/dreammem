@@ -19,7 +19,8 @@ DreamMem 把原始会话、长期记忆和上下文注入分开管理：Agent �
 - **证据可追溯与语义纠错**：新模型笔记必须引用真实的 `session-id:event-id`；修改现有笔记必须提供当前会话证据，模型可根据原始记录修正错误内容。
 - **四层记忆结构**：原始会话、证据笔记、主题 wiki、启动索引各自承担不同职责，不再把所有历史塞进一个不断膨胀的 `MEMORY.md`。
 - **可恢复的版本历史**：每次正式变更都有完整快照；回滚会生成一个新版本，而不是删除历史。过期候选会被拒绝应用。
-- **有界上下文与混合来源召回**：`MEMORY.md` 最多 200 行、25 KiB；SQLite FTS5 同时检索笔记、wiki 和原始会话，并提供中文子串匹配兜底。
+- **有界启动与 Agent 主动召回**：默认只自动注入 `MEMORY.md`（最多 200 行、25 KiB）。主 Agent 先搜索紧凑候选，再读取选中的笔记或 wiki、沿链接继续导航，并按需查看原始证据，而不是一次性接收所有检索全文。
+- **混合来源的词法检索**：SQLite FTS5/BM25 同时检索笔记、wiki 和原始会话，并提供中文子串匹配兜底。Agentic 指主 Agent 控制检索循环，不把底层 FTS/LIKE 搜索包装成向量或语义检索。
 - **跨会话与多轮整理**：一次 Dreaming 可运行 1～5 轮，保留现有 wiki 输入，生成跨会话综合笔记和自动维护的 wiki 索引。
 - **本地、可移植、模型无关**：只使用 Markdown、JSONL 和 SQLite，Python 核心零运行时第三方依赖；支持确定性整理、本地 Ollama 和任意外部模型适配器。
 - **防篡改审计与显式边界**：原始 JSONL 事件带 SHA-256 哈希链，`doctor` 检查哈希、证据、元数据和索引上限；证据与事实真实性始终分开处理。
@@ -78,12 +79,29 @@ flowchart LR
 
 SQLite 只承担检索索引职责，不替代上述可审计文件。笔记采用 JSON-valued YAML front matter，既是可读的 Markdown，也无需引入 YAML 依赖即可解析。
 
+### 主 Agent 渐进式召回
+
+默认召回由主 Agent 自己控制，不要求额外的 Memory Agent，也不再把搜索全文一次性塞入上下文：
+
+```text
+有界 MEMORY.md 索引
+  → recall(query)：获取紧凑候选
+  → read(wiki/... 或 notes/...)：读取完整页面、链接和证据引用
+  → read(linked page)：需要时沿链接继续阅读
+  → evidence(session:event)：查看目标事件附近的原始会话
+  → 改写 query 继续搜索，或在证据充分后停止
+```
+
+`dreammem recall` 默认只返回摘要，`--show` 保留旧的完整正文行为。`dreammem read` 只允许读取 `MEMORY.md`、`notes/**/*.md` 和 `wiki/**/*.md`；`dreammem evidence` 接受 `session-id:event-id` 或 `transcripts/session.jsonl#event-id`。页面和证据窗口都有字符预算，路径穿越和符号链接逃逸会被拒绝，读取操作不会改变记忆版本号。
+
+这里实现的是**词法搜索之上的 Agentic 导航**，不是向量检索：FTS5/BM25 和子串匹配负责找候选，主 Agent 负责决定读什么、是否沿链接继续，以及证据是否足够。
+
 ### 模块划分
 
 | 模块 | 职责 |
 | --- | --- |
 | [`src/dreammem/models.py`](src/dreammem/models.py) | 笔记、候选和召回结果的数据模型与序列化 |
-| [`src/dreammem/store.py`](src/dreammem/store.py) | 原始事件、候选隔离、证据校验、版本、应用和回滚 |
+| [`src/dreammem/store.py`](src/dreammem/store.py) | 原始事件、候选隔离、证据校验、有界页面/证据读取、版本、应用和回滚 |
 | [`src/dreammem/consolidate.py`](src/dreammem/consolidate.py) | Heuristic、Ollama 和外部命令整理器 |
 | [`src/dreammem/index.py`](src/dreammem/index.py) | 有界 `MEMORY.md`、FTS5 索引与子串召回 |
 | [`src/dreammem/cli.py`](src/dreammem/cli.py) | 面向人和宿主集成的命令行接口 |
@@ -128,10 +146,14 @@ dreammem dream --provider heuristic --session demo
 # 4. 随时查看本次变更，包括自动应用的 Dream
 dreammem diff <dream-id>
 
-# 5. 按需检索笔记、wiki 和原始会话
-dreammem recall "pytest" --show
+# 5. 搜索紧凑候选，再只读取选中的 wiki 页面
+dreammem recall "pytest"
+dreammem read wiki/testing.md
 
-# 6. 检查哈希、证据、元数据和索引上限
+# 6. 查看证据目标事件及其前后原始上下文
+dreammem evidence demo:<event-id> --before 2 --after 2
+
+# 7. 检查哈希、证据、元数据和索引上限
 dreammem doctor
 
 # 可选：改为只生成候选，人工审查后再应用
@@ -152,8 +174,10 @@ dreammem diff "$job"
 
 原生 [DSH 插件](plugins/dsh/README.md)提供：
 
-- `dreammem_recall`、`dreammem_remember`、`dreammem_dream` 三个工具；
-- 通过 `agent/pre-step` 注入有界索引和相关记忆；
+- 五个工具：`dreammem_recall`、`dreammem_read`、`dreammem_evidence`、`dreammem_remember`、`dreammem_dream`；
+- 通过 `agent/pre-step` 每会话只注入一次有界 `MEMORY.md`，并提供主 Agent 渐进式主动召回指引；
+- 紧凑候选搜索、完整笔记/wiki 读取、链接导航和有界原始证据窗口；
+- 可选 `autoRecall: true` 兼容模式，按新的直接用户消息自动注入完整相关记忆；
 - 会话进入 `idle` 时回写用户、助手和工具事件，并通过外部事件 ID 避免重复写入；
 - 新事件到达后自动运行 Dreaming；重复空闲通知不会重复整理；
 - `dreammem_dream run` 自动应用校验通过的变更，`propose` 创建人工候选；版本回滚仍只由人工 CLI 控制。

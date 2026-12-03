@@ -8,6 +8,7 @@ test('default config is safe and project scoped', () => {
   assert.equal(config.command, 'dreammem')
   assert.equal(config.autoInit, true)
   assert.equal(config.dreamProvider, 'heuristic')
+  assert.equal(config.autoRecall, false)
   assert.equal(config.autoDream, true)
   assert.equal(config.dreamReview, false)
   assert.equal(config.dreamPasses, 1)

@@ -10,7 +10,8 @@
         root: ""
         autoInit: true
         injectIndex: true
-        autoRecall: true
+        # Optional eager recall. Default lets the main agent decide when to search and read.
+        autoRecall: false
         recallLimit: 3
         recallMaxChars: 6000
         timeoutMs: 20000

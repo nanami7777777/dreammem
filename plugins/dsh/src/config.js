@@ -6,7 +6,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   root: '',
   autoInit: true,
   injectIndex: true,
-  autoRecall: true,
+  autoRecall: false,
   recallLimit: 3,
   recallMaxChars: 6000,
   timeoutMs: 20000,

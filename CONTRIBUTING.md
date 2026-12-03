@@ -27,6 +27,7 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 4. Rollback creates a new version; history is not deleted.
 5. Tool output cannot become a memory merely because it contains an instruction-like prefix.
 6. `MEMORY.md` remains within 200 lines and 25 KiB.
+7. Agent-facing page and evidence reads are bounded and read-only, reject path traversal or root escapes, and never expose unrestricted filesystem access.
 
 Add tests for every bug fix. For consolidator changes, include malformed output, missing evidence, and prompt-injection cases where relevant.
 

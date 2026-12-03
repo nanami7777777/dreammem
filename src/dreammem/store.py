@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
+import re
 import shutil
 import tempfile
 import time
@@ -165,6 +167,22 @@ class Store:
 
     @staticmethod
     def _write_wiki_index(memory_root: Path) -> None:
+        def title_and_summary(page: Path) -> tuple[str, str]:
+            lines = page.read_text(encoding="utf-8").splitlines()
+            title = next((line[2:].strip() for line in lines if line.startswith("# ")), page.stem)
+            for line in lines:
+                text = line.strip()
+                if (
+                    not text or text.startswith(("#", "---", "Generated from", "Generated navigation"))
+                ):
+                    continue
+                link = re.match(r"-\s+\[([^\]]+)\]", text)
+                if link:
+                    text = link.group(1)
+                text = re.sub(r"\s+", " ", text).strip()
+                return title, text if len(text) <= 160 else text[:157] + "..."
+            return title, ""
+
         pages = [
             path for path in sorted((memory_root / "wiki").rglob("*.md"))
             if path.relative_to(memory_root / "wiki").as_posix() != "index.md"
@@ -174,9 +192,9 @@ class Store:
         lines = ["# Memory wiki", "", "Generated navigation. Follow source links and verify current reality.", ""]
         for page in pages:
             relative = page.relative_to(memory_root / "wiki").as_posix()
-            page_lines = page.read_text(encoding="utf-8").splitlines()
-            title = page_lines[0].removeprefix("# ").strip() if page_lines else ""
-            lines.append(f"- [{title or page.stem}]({relative})")
+            title, summary = title_and_summary(page)
+            suffix = f" — {summary}" if summary else ""
+            lines.append(f"- [{title}]({relative}){suffix}")
         if not pages:
             lines.append("No wiki pages yet.")
         _atomic_write(memory_root / "wiki" / "index.md", "\n".join(lines) + "\n")
@@ -303,6 +321,139 @@ class Store:
         index = MemoryIndex(self.database)
         index.rebuild(self.memory, self.transcripts)
         return index.search(query, limit)
+
+    def _memory_path(self, value: str) -> tuple[str, Path]:
+        relative = PurePosixPath(value.strip())
+        if (
+            relative.is_absolute() or ".." in relative.parts or relative.suffix != ".md"
+            or not relative.name or relative.as_posix() != "MEMORY.md"
+            and not relative.as_posix().startswith(("notes/", "wiki/"))
+        ):
+            raise DreamMemError(f"unsafe memory path: {value}")
+        normalized = relative.as_posix()
+        candidate = (self.memory / relative).resolve()
+        try:
+            candidate.relative_to(self.memory.resolve())
+        except ValueError as exc:
+            raise DreamMemError(f"unsafe memory path: {value}") from exc
+        if not candidate.is_file():
+            raise NotFoundError(f"memory page not found: {normalized}")
+        return normalized, candidate
+
+    def _memory_links(self, source_path: str, content: str) -> list[str]:
+        targets = re.findall(r"(?<!!)\[[^\]]*\]\(([^)]+)\)", content)
+        targets.extend(match.split("|", 1)[0] for match in re.findall(r"\[\[([^\]]+)\]\]", content))
+        links: set[str] = set()
+        for raw_target in targets:
+            target = raw_target.strip().split("#", 1)[0]
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            if target == "MEMORY.md" or target.startswith(("notes/", "wiki/")):
+                combined = target
+            else:
+                combined = posixpath.join(posixpath.dirname(source_path), target)
+            normalized = posixpath.normpath(combined)
+            if not PurePosixPath(normalized).suffix:
+                normalized += ".md"
+            try:
+                path, _ = self._memory_path(normalized)
+            except DreamMemError:
+                continue
+            links.add(path)
+        return sorted(links)
+
+    def read_memory(self, path: str, *, max_chars: int = 12000) -> dict[str, object]:
+        """Read one curated memory page and expose valid links for agent navigation."""
+        self._require_init()
+        if not 100 <= max_chars <= 50000:
+            raise DreamMemError("max chars must be between 100 and 50000")
+        normalized, source = self._memory_path(path)
+        raw_content = source.read_text(encoding="utf-8")
+        if normalized.startswith("notes/"):
+            note = Note.from_markdown(source, self.memory)
+            content = note.content
+            kind, topic, status = note.kind, note.topic, note.status
+            evidence = list(note.evidence)
+        else:
+            content = raw_content
+            kind = "index" if normalized == "MEMORY.md" else "wiki"
+            topic = "index" if kind == "index" else PurePosixPath(normalized).parent.name
+            status = "active"
+            evidence = sorted({
+                f"{match.group(1)}:{match.group(2)}"
+                for match in re.finditer(
+                    r"([A-Za-z0-9_\-\u3400-\u9fff]+):(evt_[A-Za-z0-9_-]+)", content,
+                )
+            })
+        return {
+            "path": normalized,
+            "kind": kind,
+            "topic": topic,
+            "status": status,
+            "content": content[:max_chars],
+            "truncated": len(content) > max_chars,
+            "links": self._memory_links(normalized, raw_content),
+            "evidence": evidence,
+        }
+
+    def read_evidence(
+        self,
+        reference: str,
+        *,
+        before: int = 2,
+        after: int = 2,
+        max_chars: int = 12000,
+    ) -> dict[str, object]:
+        """Resolve session:event or a transcript search path into a bounded event window."""
+        self._require_init()
+        if not 0 <= before <= 20 or not 0 <= after <= 20:
+            raise DreamMemError("evidence before and after must be between 0 and 20")
+        if not 100 <= max_chars <= 50000:
+            raise DreamMemError("max chars must be between 100 and 50000")
+        reference = reference.strip()
+        if "#" in reference:
+            raw_path, event_id = reference.rsplit("#", 1)
+            transcript_path = PurePosixPath(raw_path)
+            if (
+                transcript_path.is_absolute() or ".." in transcript_path.parts
+                or len(transcript_path.parts) != 2 or transcript_path.parts[0] != "transcripts"
+                or transcript_path.suffix != ".jsonl"
+            ):
+                raise DreamMemError(f"unsafe evidence reference: {reference}")
+            session_id = transcript_path.name.removesuffix(".jsonl")
+        else:
+            session_id, separator, event_id = reference.partition(":")
+            if not separator:
+                raise DreamMemError("evidence must be session-id:event-id or transcripts/session.jsonl#event-id")
+        session_id = slugify(session_id)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", event_id):
+            raise DreamMemError(f"unsafe evidence event id: {event_id}")
+        events = self.read_transcripts([session_id])[session_id]
+        target = next((index for index, event in enumerate(events) if event.get("id") == event_id), None)
+        if target is None:
+            raise NotFoundError(f"evidence event not found: {session_id}:{event_id}")
+        start, end = max(0, target - before), min(len(events), target + after + 1)
+        selected = list(enumerate(events[start:end], start=start))
+        allowance = max(1, max_chars // max(1, len(selected)))
+        window: list[dict[str, object]] = []
+        for position, event in selected:
+            content = str(event.get("content", ""))
+            window.append({
+                "reference": f"transcripts/{session_id}.jsonl#{event['id']}",
+                "id": event["id"],
+                "role": event.get("role", "unknown"),
+                "content": content[:allowance],
+                "created_at": event.get("created_at", ""),
+                "tool_name": event.get("tool_name", ""),
+                "is_target": position == target,
+                "truncated": len(content) > allowance,
+            })
+        return {
+            "session_id": session_id,
+            "event_id": event_id,
+            "events": window,
+            "truncated": any(event["truncated"] for event in window),
+        }
 
     def _replace_memory(self, source: Path) -> None:
         swap = self.root / f".swap-{uuid4().hex}"
