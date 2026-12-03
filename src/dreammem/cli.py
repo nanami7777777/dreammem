@@ -21,7 +21,7 @@ def _print_json(value: object) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dreammem",
-        description="Local-first agent memory with reviewable dreaming.",
+        description="Local-first agent memory with automatic, auditable dreaming.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -39,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--session", required=True, help="session id")
     log.add_argument("--role", choices=("user", "assistant", "tool", "system"), default="user")
     log.add_argument("--remember", action="store_true", help="explicitly mark this event as a memory candidate")
+    log.add_argument("--salience", type=float, default=1.0, help="candidate importance from 0 to 1")
     log.add_argument("--tool-name", default="")
     log.add_argument("--topic", default="", help="topic hint for heuristic dreaming")
     log.add_argument("--kind", choices=KINDS, default="", help="kind hint for heuristic dreaming")
@@ -50,12 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
     remember.add_argument("--kind", choices=KINDS, default="fact")
     remember.add_argument("--topic", default="general")
     remember.add_argument("--status", choices=("confirmed", "unverified"), default="unverified")
+    remember.add_argument("--salience", type=float, default=1.0, help="index priority from 0 to 1")
     remember.add_argument("--session", default="")
     remember.add_argument("--evidence", action="append", default=[], help="session-id:event-id; repeatable")
     remember.add_argument("--tag", action="append", default=[])
     remember.add_argument("--json", action="store_true", help="print machine-readable note metadata")
 
-    recall = commands.add_parser("recall", help="search active notes and wiki pages")
+    recall = commands.add_parser("recall", help="search active notes, wiki pages, and raw transcripts")
     recall.add_argument("query")
     recall.add_argument("--limit", type=int, default=8)
     recall.add_argument("--json", action="store_true")
@@ -65,8 +67,11 @@ def build_parser() -> argparse.ArgumentParser:
     list_notes.add_argument("--all", action="store_true", help="include superseded notes")
     list_notes.add_argument("--json", action="store_true")
 
-    dream = commands.add_parser("dream", help="build a candidate memory without modifying live memory")
+    dream = commands.add_parser("dream", help="consolidate memory and auto-apply validated changes")
     dream.add_argument("--provider", choices=("heuristic", "ollama", "command"), default="heuristic")
+    dream.add_argument("--review", action="store_true", help="leave changes in staging for manual apply")
+    dream.add_argument("--passes", type=int, default=1, help="iterative consolidation passes, 1-5")
+    dream.add_argument("--min-salience", type=float, default=0.4, help="minimum score for new notes, 0-1")
     dream.add_argument("--session", action="append", default=[], help="session to read; repeatable; default is all")
     dream.add_argument("--instructions", default="", help="high-level consolidation goal")
     dream.add_argument("--model", default="", help="Ollama model, for example qwen3:8b")
@@ -102,7 +107,7 @@ def _run(args: argparse.Namespace) -> int:
         store.init()
         print(f"Initialized DreamMem at {store.root}")
     elif command == "log":
-        metadata = {"topic": args.topic, "kind": args.kind, "tags": args.tag}
+        metadata = {"topic": args.topic, "kind": args.kind, "tags": args.tag, "salience": args.salience}
         metadata = {key: value for key, value in metadata.items() if value}
         event = store.log_event(
             args.session, args.content, role=args.role, remember=args.remember,
@@ -112,7 +117,7 @@ def _run(args: argparse.Namespace) -> int:
     elif command == "remember":
         note = store.remember(
             args.content, kind=args.kind, topic=args.topic, status=args.status,
-            session_id=args.session, evidence=args.evidence, tags=args.tag,
+            salience=args.salience, session_id=args.session, evidence=args.evidence, tags=args.tag,
         )
         if args.json:
             _print_json(note.to_dict())
@@ -146,11 +151,19 @@ def _run(args: argparse.Namespace) -> int:
             url=args.url,
             command=args.command,
             timeout=args.timeout,
+            review=args.review,
+            passes=args.passes,
+            min_salience=args.min_salience,
         )
         _print_json(metadata)
         if not args.json:
-            print(f"Review with: dreammem diff {metadata['id']}")
-            print(f"Apply with:  dreammem apply {metadata['id']}")
+            if metadata["status"] == "proposed":
+                print(f"Review with: dreammem diff {metadata['id']}")
+                print(f"Apply with:  dreammem apply {metadata['id']}")
+            elif metadata["status"] == "applied":
+                print(f"Auto-applied {metadata['id']} as v{metadata['applied_revision']:06d}")
+            elif metadata["status"] == "unchanged":
+                print("No memory changes.")
     elif command == "diff":
         print(store.diff(args.dream_id), end="")
     elif command == "apply":

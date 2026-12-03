@@ -141,6 +141,7 @@ export async function rememberFromTool(config, root, session, callId, args, sign
     '--kind', args.kind || 'fact',
     '--topic', args.topic || 'general',
     '--status', args.status || 'unverified',
+    '--salience', String(args.salience ?? 1.0),
     '--session', event.session_id,
     '--evidence', `${event.session_id}:${event.id}`,
     '--json',

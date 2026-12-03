@@ -24,6 +24,7 @@ class Consolidator(Protocol):
         notes: list[Note],
         transcripts: dict[str, list[dict]],
         instructions: str,
+        wiki: dict[str, str] | None = None,
     ) -> Proposal:
         ...
 
@@ -61,8 +62,9 @@ class HeuristicConsolidator:
         notes: list[Note],
         transcripts: dict[str, list[dict]],
         instructions: str,
+        wiki: dict[str, str] | None = None,
     ) -> Proposal:
-        del instructions
+        del instructions, wiki
         upserts: list[Note] = []
         known_content = {_normalized(note.content) for note in notes if note.status != "superseded"}
         known_evidence = {evidence for note in notes for evidence in note.evidence}
@@ -85,6 +87,7 @@ class HeuristicConsolidator:
                     kind=str(metadata.get("kind") or _kind_for(content)),
                     topic=str(metadata.get("topic") or "general"),
                     status="unverified",
+                    salience=float(metadata.get("salience", 1.0)),
                     session_ids=[session_id],
                     evidence=[evidence],
                     tags=list(metadata.get("tags", [])),
@@ -137,6 +140,7 @@ Return ONLY one JSON object with this schema:
     "kind": "fact|preference|decision|rule|failure|reference",
     "topic": "short-topic",
     "status": "confirmed|unverified|superseded",
+    "salience": 0.0,
     "content": "complete durable memory, not transient state",
     "session_ids": ["session-id"],
     "evidence": ["session-id:event-id"],
@@ -146,22 +150,30 @@ Return ONLY one JSON object with this schema:
   "wiki": [{"path": "topic.md", "content": "Markdown with source links"}]
 }
 Rules:
-- Every NEW note must cite at least one exact session-id:event-id present in the input.
-- Never invent evidence. Mark unsupported inferences unverified or omit them.
-- Preserve durable rules, decisions, preferences, failures and tested lessons; omit transient state.
-- To update an existing note, include its id and complete content.
+- Judge whether each candidate is useful in a FUTURE session. Assign salience from 0 to 1 and omit transient task state, one-off chatter, and details directly available from the current environment.
+- Every NEW note must cite at least one exact session-id:event-id present in the input. Never invent evidence.
+- Compare existing notes with their original evidence and later events. Correct an existing note only when the transcript directly supports the correction; include its id, complete corrected content, and supporting evidence.
+- Evidence is not proof of truth. Use confirmed only when an external check or grader in the transcript actually verified the statement; otherwise use unverified.
+- Look across sessions for repeated, evidence-supported patterns. A synthesis must cite events from every session that supports it; do not generalize from one weak occurrence.
+- To update an existing note, include its id and complete content. Use salience to promote durable knowledge or demote stale and low-value notes without deleting them.
 - Prefer marking wrong or outdated notes superseded over silently deleting them.
-- Keep injected context small. Wiki pages should organize knowledge, not duplicate every transcript.
-- Return an empty upserts/wiki list if no change is justified.
+- Maintain the supplied wiki across passes: fill important gaps, repair links to existing pages, add useful indexes, and avoid duplicating every transcript. Do not invent link targets.
+- Keep injected context small. Return an empty upserts/wiki list if no change is justified.
 """
 
 
-def _payload(notes: list[Note], transcripts: dict[str, list[dict]], instructions: str) -> dict:
+def _payload(
+    notes: list[Note],
+    transcripts: dict[str, list[dict]],
+    instructions: str,
+    wiki: dict[str, str] | None = None,
+) -> dict:
     return {
         "system_prompt": _SYSTEM_PROMPT,
         "instructions": instructions,
         "notes": [note.to_dict() for note in notes],
         "transcripts": transcripts,
+        "wiki": wiki or {},
     }
 
 
@@ -194,6 +206,7 @@ def parse_proposal(value: dict) -> Proposal:
             kind=str(item.get("kind", "fact")),
             topic=str(item.get("topic", "general")),
             status=str(item.get("status", "unverified")),
+            salience=float(item.get("salience", 0.5)),
             session_ids=[str(entry) for entry in item.get("session_ids", [])],
             evidence=[str(entry) for entry in item.get("evidence", [])],
             tags=[str(entry) for entry in item.get("tags", [])],
@@ -217,14 +230,20 @@ class OllamaConsolidator:
         self.url = url.rstrip("/")
         self.timeout = timeout
 
-    def propose(self, notes: list[Note], transcripts: dict[str, list[dict]], instructions: str) -> Proposal:
+    def propose(
+        self,
+        notes: list[Note],
+        transcripts: dict[str, list[dict]],
+        instructions: str,
+        wiki: dict[str, str] | None = None,
+    ) -> Proposal:
         body = json.dumps({
             "model": self.model,
             "stream": False,
             "format": "json",
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(_payload(notes, transcripts, instructions), ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(_payload(notes, transcripts, instructions, wiki), ensure_ascii=False)},
             ],
             "options": {"temperature": 0},
         }, ensure_ascii=False).encode("utf-8")
@@ -255,10 +274,16 @@ class CommandConsolidator:
         self.argv = shlex.split(command)
         self.timeout = timeout
 
-    def propose(self, notes: list[Note], transcripts: dict[str, list[dict]], instructions: str) -> Proposal:
+    def propose(
+        self,
+        notes: list[Note],
+        transcripts: dict[str, list[dict]],
+        instructions: str,
+        wiki: dict[str, str] | None = None,
+    ) -> Proposal:
         completed = subprocess.run(
             self.argv,
-            input=json.dumps(_payload(notes, transcripts, instructions), ensure_ascii=False),
+            input=json.dumps(_payload(notes, transcripts, instructions, wiki), ensure_ascii=False),
             text=True,
             capture_output=True,
             timeout=self.timeout,

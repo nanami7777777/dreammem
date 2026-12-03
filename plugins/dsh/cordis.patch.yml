@@ -16,6 +16,10 @@
         timeoutMs: 20000
         captureTranscripts: true
         captureLookback: 50
+        autoDream: true
+        dreamReview: false
+        dreamPasses: 1
+        minSalience: 0.4
         dreamProvider: heuristic
         dreamModel: ""
         dreamUrl: http://127.0.0.1:11434

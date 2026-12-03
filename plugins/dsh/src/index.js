@@ -54,23 +54,63 @@ function transcriptEvent(event, index, sessionId) {
 }
 
 async function captureAgent(config, agent, state) {
+  const session = agent.session
+  const events = Array.isArray(session.events) ? session.events : []
+  const start = state.initialized
+    ? state.nextIndex
+    : Math.max(0, events.length - config.captureLookback)
+  const root = rootForSession(config, session)
+  await ensureStore(config, root)
+  let captured = 0
+  for (let index = start; index < events.length; index += 1) {
+    const mapped = transcriptEvent(events[index], index, session.id)
+    if (!mapped?.content?.trim()) continue
+    await logHostEvent(config, root, session.id, mapped.content, mapped)
+    captured += 1
+  }
+  state.nextIndex = events.length
+  state.initialized = true
+  return captured
+}
+
+function dreamArguments(config, sessionId, options = {}) {
+  const args = [
+    'dream', '--provider', config.dreamProvider, '--session', sessionId,
+    '--passes', String(config.dreamPasses), '--min-salience', String(config.minSalience),
+    '--timeout', String(Math.max(1, Math.ceil(config.timeoutMs / 1000))), '--json',
+  ]
+  if (options.review) args.push('--review')
+  if (options.instructions?.trim()) args.push('--instructions', options.instructions)
+  if (config.dreamModel) args.push('--model', config.dreamModel)
+  if (config.dreamUrl) args.push('--url', config.dreamUrl)
+  if (config.dreamCommand) args.push('--command', config.dreamCommand)
+  return args
+}
+
+async function runIdleTasks(config, agent, state, warn) {
   if (state.inFlight) return
   state.inFlight = true
   try {
-    const session = agent.session
-    const events = Array.isArray(session.events) ? session.events : []
-    const start = state.initialized
-      ? state.nextIndex
-      : Math.max(0, events.length - config.captureLookback)
-    const root = rootForSession(config, session)
-    await ensureStore(config, root)
-    for (let index = start; index < events.length; index += 1) {
-      const mapped = transcriptEvent(events[index], index, session.id)
-      if (!mapped?.content?.trim()) continue
-      await logHostEvent(config, root, session.id, mapped.content, mapped)
+    if (config.captureTranscripts) {
+      try {
+        await captureAgent(config, agent, state)
+      } catch (error) {
+        warn('DreamMem transcript capture failed', error)
+        return
+      }
     }
-    state.nextIndex = events.length
-    state.initialized = true
+    const eventCount = Array.isArray(agent.session.events) ? agent.session.events.length : 0
+    if (!config.autoDream || eventCount === 0 || state.lastDreamIndex === eventCount) return
+    try {
+      const root = rootForSession(config, agent.session)
+      await ensureStore(config, root)
+      const job = await runJson(config, root, dreamArguments(config, agent.session.id, { review: config.dreamReview }))
+      if (config.dreamReview || job.status === 'applied' || job.status === 'unchanged') {
+        state.lastDreamIndex = eventCount
+      }
+    } catch (error) {
+      warn('DreamMem automatic dreaming failed', error)
+    }
   } finally {
     state.inFlight = false
   }
@@ -142,6 +182,7 @@ function registerRememberTool(ctx, config) {
       kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'rule', 'failure', 'reference'] },
       topic: { type: 'string', description: 'Short topic such as testing or user-preferences.' },
       status: { type: 'string', enum: ['unverified', 'confirmed'], description: 'Use confirmed only after checking current reality.' },
+      salience: { type: 'number', description: 'Future usefulness and startup-index priority, from 0 to 1.' },
       tags: { type: 'array', items: { type: 'string' } },
     },
     output: {
@@ -156,6 +197,9 @@ function registerRememberTool(ctx, config) {
     },
     async execute(args, exec) {
       if (!args.content.trim()) throw new Error('content cannot be empty')
+      if (args.salience !== undefined && (!Number.isFinite(args.salience) || args.salience < 0 || args.salience > 1)) {
+        throw new Error('salience must be between 0 and 1')
+      }
       const session = sessionFor(exec)
       const root = rootForSession(config, session)
       await ensureStore(config, root, exec.signal)
@@ -169,9 +213,9 @@ function registerRememberTool(ctx, config) {
 function registerDreamTool(ctx, config) {
   ctx.tools.register(defineTool({
     name: 'dreammem_dream',
-    description: 'Propose, inspect, or discard a reviewable memory consolidation. This tool deliberately cannot apply candidates or roll back versions; a human must use the dreammem CLI for those operations.',
+    description: 'Consolidate durable memory from transcripts. Run applies validated changes with snapshots; propose leaves a candidate for human review. This tool cannot roll back versions.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['propose', 'diff', 'discard'] },
+      action: { type: 'string', required: true, enum: ['run', 'propose', 'diff', 'discard'] },
       jobId: { type: 'string', description: 'Required for diff and discard.' },
       instructions: { type: 'string', description: 'Optional high-level goal for propose.' },
     },
@@ -187,22 +231,18 @@ function registerDreamTool(ctx, config) {
         type: 'text',
         text: value.action === 'diff'
           ? value.diff
-          : `${value.action}: ${value.jobId} (${value.status}).${value.action === 'propose' ? ' Review with dreammem diff, then apply with the human-operated CLI.' : ''}`,
+          : `${value.action}: ${value.jobId} (${value.status}).${value.status === 'proposed' ? ' Review with dreammem diff, then apply with the human-operated CLI.' : ''}`,
       }],
     },
     async execute(args, exec) {
       const session = sessionFor(exec)
       const root = rootForSession(config, session)
       await ensureStore(config, root, exec.signal)
-      if (args.action === 'propose') {
-        const commandArgs = [
-          'dream', '--provider', config.dreamProvider, '--session', session.id,
-          '--timeout', String(Math.max(1, Math.ceil(config.timeoutMs / 1000))), '--json',
-        ]
-        if (args.instructions?.trim()) commandArgs.push('--instructions', args.instructions)
-        if (config.dreamModel) commandArgs.push('--model', config.dreamModel)
-        if (config.dreamUrl) commandArgs.push('--url', config.dreamUrl)
-        if (config.dreamCommand) commandArgs.push('--command', config.dreamCommand)
+      if (args.action === 'run' || args.action === 'propose') {
+        const commandArgs = dreamArguments(config, session.id, {
+          instructions: args.instructions,
+          review: args.action === 'propose' || config.dreamReview,
+        })
         const job = await runJson(config, root, commandArgs, exec.signal)
         return { action: args.action, jobId: job.id, status: job.status, diff: '' }
       }
@@ -264,15 +304,16 @@ export function apply(ctx, rawConfig = {}) {
     }, { prepend: true })
   }
 
-  if (config.captureTranscripts) {
+  if (config.captureTranscripts || config.autoDream) {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status !== 'idle') return
       let state = captureStates.get(agent)
       if (!state) {
-        state = { initialized: false, nextIndex: 0, inFlight: false }
+        state = { initialized: false, nextIndex: 0, inFlight: false, lastDreamIndex: -1 }
         captureStates.set(agent, state)
       }
-      return captureAgent(config, agent, state).catch(error => warn('DreamMem transcript capture failed', error))
+      return runIdleTasks(config, agent, state, warn)
+        .catch(error => warn('DreamMem idle task failed', error))
     })
   }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -25,13 +26,15 @@ def render_memory_index(notes: list[Note]) -> str:
     """Render at most 200 lines and 25 KiB, including the header."""
 
     active = [note for note in notes if note.status != "superseded"]
-    active.sort(key=lambda note: (note.status != "confirmed", note.updated_at, note.id), reverse=False)
-    active.sort(key=lambda note: note.updated_at, reverse=True)
+    active.sort(
+        key=lambda note: (note.salience, note.status == "confirmed", note.updated_at, note.id),
+        reverse=True,
+    )
     lines = list(_INDEX_HEADER)
     truncated = False
     for note in active:
         path = note.path or f"notes/{note.topic}/{note.id}.md"
-        line = f"- [{note.kind}/{note.status}] {note.summary} -> `{path}`"
+        line = f"- [{note.kind}/{note.status}; salience={note.salience:.2f}] {note.summary} -> `{path}`"
         candidate = lines + [line]
         if len(candidate) > MAX_INDEX_LINES or len(("\n".join(candidate) + "\n").encode("utf-8")) > MAX_INDEX_BYTES:
             truncated = True
@@ -56,7 +59,7 @@ class MemoryIndex:
         self.fts_available = False
 
     @staticmethod
-    def _documents(memory_root: Path) -> list[dict[str, str]]:
+    def _documents(memory_root: Path, transcripts_root: Path | None = None) -> list[dict[str, str]]:
         documents: list[dict[str, str]] = []
         for path in sorted((memory_root / "notes").rglob("*.md")):
             note = Note.from_markdown(path, memory_root)
@@ -77,11 +80,25 @@ class MemoryIndex:
                 "status": "active",
                 "content": path.read_text(encoding="utf-8"),
             })
+        if transcripts_root:
+            for path in sorted(transcripts_root.glob("*.jsonl")):
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    documents.append({
+                        "path": f"transcripts/{path.stem}.jsonl#{event['id']}",
+                        "note_id": str(event["id"]),
+                        "kind": "transcript",
+                        "topic": path.stem,
+                        "status": "raw",
+                        "content": f"{event.get('role', 'unknown')}: {event.get('content', '')}",
+                    })
         return documents
 
-    def rebuild(self, memory_root: Path) -> None:
+    def rebuild(self, memory_root: Path, transcripts_root: Path | None = None) -> None:
         self.database.parent.mkdir(parents=True, exist_ok=True)
-        documents = self._documents(memory_root)
+        documents = self._documents(memory_root, transcripts_root)
         with closing(sqlite3.connect(self.database)) as connection, connection:
             connection.execute("DROP TABLE IF EXISTS documents_fts")
             connection.execute("DROP TABLE IF EXISTS documents")

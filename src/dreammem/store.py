@@ -141,10 +141,45 @@ class Store:
         return revision
 
     def _reindex(self) -> None:
-        MemoryIndex(self.database).rebuild(self.memory)
+        MemoryIndex(self.database).rebuild(self.memory, self.transcripts)
 
     def _notes_at(self, memory_root: Path) -> list[Note]:
         return [Note.from_markdown(path, memory_root) for path in sorted((memory_root / "notes").rglob("*.md"))]
+
+    @staticmethod
+    def _wiki_at(memory_root: Path) -> dict[str, str]:
+        return {
+            path.relative_to(memory_root / "wiki").as_posix(): path.read_text(encoding="utf-8")
+            for path in sorted((memory_root / "wiki").rglob("*.md"))
+        }
+
+    @staticmethod
+    def _fingerprint(memory_root: Path) -> str:
+        digest = hashlib.sha256()
+        for path in sorted(memory_root.rglob("*.md")):
+            digest.update(path.relative_to(memory_root).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+        return digest.hexdigest()
+
+    @staticmethod
+    def _write_wiki_index(memory_root: Path) -> None:
+        pages = [
+            path for path in sorted((memory_root / "wiki").rglob("*.md"))
+            if path.relative_to(memory_root / "wiki").as_posix() != "index.md"
+        ]
+        if not pages and not (memory_root / "wiki" / "index.md").exists():
+            return
+        lines = ["# Memory wiki", "", "Generated navigation. Follow source links and verify current reality.", ""]
+        for page in pages:
+            relative = page.relative_to(memory_root / "wiki").as_posix()
+            page_lines = page.read_text(encoding="utf-8").splitlines()
+            title = page_lines[0].removeprefix("# ").strip() if page_lines else ""
+            lines.append(f"- [{title or page.stem}]({relative})")
+        if not pages:
+            lines.append("No wiki pages yet.")
+        _atomic_write(memory_root / "wiki" / "index.md", "\n".join(lines) + "\n")
 
     def list_notes(self, include_superseded: bool = True) -> list[Note]:
         self._require_init()
@@ -158,6 +193,7 @@ class Store:
         kind: str = "fact",
         topic: str = "general",
         status: str = "unverified",
+        salience: float = 1.0,
         session_id: str = "",
         evidence: list[str] | None = None,
         tags: list[str] | None = None,
@@ -168,6 +204,7 @@ class Store:
             kind=kind,
             topic=topic,
             status=status,
+            salience=salience,
             session_ids=[slugify(session_id)] if session_id else [],
             evidence=evidence or [],
             tags=tags or [],
@@ -202,6 +239,14 @@ class Store:
         if role not in ("user", "assistant", "tool", "system"):
             raise DreamMemError(f"unsupported role: {role}")
         event_metadata = dict(metadata or {})
+        if "salience" in event_metadata:
+            try:
+                salience = float(event_metadata["salience"])
+            except (TypeError, ValueError) as exc:
+                raise DreamMemError("event salience must be a number between 0 and 1") from exc
+            if not 0.0 <= salience <= 1.0:
+                raise DreamMemError("event salience must be between 0 and 1")
+            event_metadata["salience"] = salience
         if remember:
             event_metadata["remember"] = True
         if external_id:
@@ -256,7 +301,7 @@ class Store:
         if limit < 1 or limit > 100:
             raise DreamMemError("limit must be between 1 and 100")
         index = MemoryIndex(self.database)
-        index.rebuild(self.memory)
+        index.rebuild(self.memory, self.transcripts)
         return index.search(query, limit)
 
     def _replace_memory(self, source: Path) -> None:
@@ -289,14 +334,36 @@ class Store:
         candidate: Path,
         proposal: Proposal,
         transcripts: dict[str, list[dict]],
-    ) -> None:
+        *,
+        min_salience: float = 0.0,
+    ) -> dict[str, object]:
         existing = {note.id: note for note in self._notes_at(candidate)}
         valid_evidence = self._event_ids(transcripts)
+        corrected: set[str] = set()
+        synthesis: set[str] = set()
+        rejected = 0
+        accepted_ids: set[str] = set()
         for note in proposal.upserts:
             old = existing.get(note.id)
+            if old is None and note.salience < min_salience:
+                rejected += 1
+                continue
             if old:
                 note.created_at = old.created_at
                 note.path = old.path
+                if note.content != old.content:
+                    if not set(note.evidence) & valid_evidence:
+                        raise DreamMemError(f"corrected note {note.id} needs current transcript evidence")
+                    corrected.add(note.id)
+                unchanged = (
+                    note.content == old.content and note.kind == old.kind and note.topic == old.topic
+                    and note.status == old.status and note.salience == old.salience
+                    and note.session_ids == old.session_ids and note.evidence == old.evidence
+                    and note.tags == old.tags and note.supersedes == old.supersedes
+                )
+                if unchanged:
+                    accepted_ids.add(note.id)
+                    continue
             else:
                 if not note.evidence:
                     raise DreamMemError(f"new dreamed note {note.id} has no evidence")
@@ -308,21 +375,32 @@ class Store:
             note.updated_at = utc_now()
             _atomic_write(candidate / note.path, note.to_markdown())
             existing[note.id] = note
-        for note in list(proposal.upserts):
+            accepted_ids.add(note.id)
+            if len(note.session_ids) >= 2 and len(set(note.evidence)) >= 2:
+                synthesis.add(note.id)
+        for note in proposal.upserts:
+            if note.id not in accepted_ids:
+                continue
             for superseded_id in note.supersedes:
                 target = existing.get(superseded_id)
                 if target is None:
                     raise DreamMemError(f"cannot supersede unknown note: {superseded_id}")
+                if target.status == "superseded":
+                    continue
                 target.status = "superseded"
                 target.updated_at = utc_now()
                 _atomic_write(candidate / target.path, target.to_markdown())
         for raw_path, content in proposal.wiki.items():
             path = self._safe_wiki_path(raw_path)
+            if path == "index.md":
+                continue
             if not content.strip():
                 raise DreamMemError(f"wiki page cannot be empty: {path}")
             _atomic_write(candidate / "wiki" / path, content.strip() + "\n")
+        self._write_wiki_index(candidate)
         notes = self._notes_at(candidate)
         _atomic_write(candidate / "MEMORY.md", render_memory_index(notes))
+        return {"rejected": rejected, "corrected": sorted(corrected), "synthesis": sorted(synthesis)}
 
     def dream(
         self,
@@ -334,39 +412,91 @@ class Store:
         url: str = "http://127.0.0.1:11434",
         command: str = "",
         timeout: float = 300,
+        review: bool = False,
+        passes: int = 1,
+        min_salience: float = 0.4,
     ) -> dict:
         self._require_init()
         from .consolidate import create_consolidator
 
-        notes = self.list_notes(include_superseded=True)
+        if not 1 <= passes <= 5:
+            raise DreamMemError("dream passes must be between 1 and 5")
+        if not 0.0 <= min_salience <= 1.0:
+            raise DreamMemError("minimum salience must be between 0 and 1")
         transcripts = self.read_transcripts(session_ids)
         job_id = new_id("drm")
         base_revision = int(self._state()["revision"])
+        base_fingerprint = self._fingerprint(self.memory)
         job_dir = self.staging / job_id
         candidate = job_dir / "candidate"
         metadata = {
             "id": job_id,
             "status": "running",
+            "mode": "review" if review else "auto",
             "provider": provider,
             "model": model,
             "base_revision": base_revision,
             "created_at": utc_now(),
             "sessions": sorted(transcripts),
             "instructions": instructions,
+            "requested_passes": passes,
+            "min_salience": min_salience,
         }
         _atomic_write(job_dir / "job.json", _json_dump(metadata))
         try:
             consolidator = create_consolidator(provider, model=model, url=url, command=command, timeout=timeout)
-            proposal = consolidator.propose(notes, transcripts, instructions)
             shutil.copytree(self.memory, candidate)
-            self._apply_proposal(candidate, proposal, transcripts)
+            corrected: set[str] = set()
+            synthesis: set[str] = set()
+            rejected = 0
+            upsert_count = 0
+            wiki_paths: set[str] = set()
+            proposal = Proposal()
+            completed_passes = 0
+            for pass_index in range(passes):
+                before = self._fingerprint(candidate)
+                proposal = consolidator.propose(
+                    self._notes_at(candidate), transcripts, instructions, self._wiki_at(candidate),
+                )
+                stats = self._apply_proposal(
+                    candidate, proposal, transcripts, min_salience=min_salience,
+                )
+                completed_passes = pass_index + 1
+                rejected += int(stats["rejected"])
+                corrected.update(stats["corrected"])
+                synthesis.update(stats["synthesis"])
+                upsert_count += len(proposal.upserts) - int(stats["rejected"])
+                wiki_paths.update(proposal.wiki)
+                _atomic_write(
+                    job_dir / f"proposal-pass-{completed_passes}.json", _json_dump(proposal.to_dict()),
+                )
+                if self._fingerprint(candidate) == before:
+                    break
             _atomic_write(job_dir / "proposal.json", _json_dump(proposal.to_dict()))
+            metadata.update({
+                "proposed_at": utc_now(),
+                "upsert_count": upsert_count,
+                "wiki_count": len(wiki_paths),
+                "pass_count": completed_passes,
+                "rejected_count": rejected,
+                "corrected_notes": sorted(corrected),
+                "synthesis_notes": sorted(synthesis),
+            })
+            if self._fingerprint(candidate) == base_fingerprint:
+                metadata["status"] = "unchanged"
+                _atomic_write(job_dir / "job.json", _json_dump(metadata))
+                return metadata
             metadata["status"] = "proposed"
-            metadata["proposed_at"] = utc_now()
-            metadata["upsert_count"] = len(proposal.upserts)
-            metadata["wiki_count"] = len(proposal.wiki)
             _atomic_write(job_dir / "job.json", _json_dump(metadata))
-            return metadata
+            if review:
+                return metadata
+            try:
+                self.apply(job_id)
+            except ConflictError as exc:
+                metadata["auto_apply_error"] = str(exc)
+                _atomic_write(job_dir / "job.json", _json_dump(metadata))
+                return metadata
+            return _read_json(job_dir / "job.json")
         except Exception as exc:
             metadata["status"] = "failed"
             metadata["error"] = str(exc)

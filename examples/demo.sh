@@ -9,4 +9,4 @@ dreammem --root "$root" log "pytest tests -q 通过。" \
   --session demo --role tool --tool-name bash
 job="$(dreammem --root "$root" dream --provider heuristic --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 dreammem --root "$root" diff "$job"
-printf '\nReview the diff, then run:\n  dreammem --root %s apply %s\n' "$root" "$job"
+printf '\nThe validated candidate was auto-applied. Use --review next time for manual approval.\nRollback remains available through: dreammem --root %s versions\n' "$root"

@@ -26,6 +26,7 @@ for session_id, events in request["transcripts"].items():
             "kind": event.get("metadata", {}).get("kind") or "fact",
             "topic": event.get("metadata", {}).get("topic") or "general",
             "status": "unverified",
+            "salience": 1.0,
             "content": event["content"],
             "session_ids": [session_id],
             "evidence": [evidence],

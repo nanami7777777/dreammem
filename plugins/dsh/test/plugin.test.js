@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -29,7 +29,7 @@ function agentFor(root) {
 }
 
 test('plugin registers the three safe tools and current lifecycle hooks', () => {
-  const { listeners, tools } = harness({ captureTranscripts: false })
+  const { listeners, tools } = harness({ captureTranscripts: false, autoDream: false })
   assert.equal(name, 'dreammem')
   assert.deepEqual(inject, ['agents', 'tools'])
   assert.deepEqual([...tools.keys()].sort(), ['dreammem_dream', 'dreammem_recall', 'dreammem_remember'])
@@ -73,8 +73,8 @@ integration('real CLI: remember, inject, recall, dream, capture, and idempotent 
   assert.match(remembered.evidence[0], /^dsh-session-one:evt_/)
 
   const recalled = await tools.get('dreammem_recall').execute({ query: 'pytest' }, exec)
-  assert.equal(recalled.results.length, 1)
-  assert.equal(recalled.results[0].status, 'confirmed')
+  assert.ok(recalled.results.some(result => result.kind === 'rule' && result.status === 'confirmed'))
+  assert.ok(recalled.results.some(result => result.kind === 'transcript' && result.status === 'raw'))
 
   const direct = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'How do I run pytest?' }] }
   const first = await listeners.get('agent/pre-step')(
@@ -99,15 +99,24 @@ integration('real CLI: remember, inject, recall, dream, capture, and idempotent 
   assert.match(diff.diff, /wiki\/testing.md/)
   const discarded = await tools.get('dreammem_dream').execute({ action: 'discard', jobId: proposed.jobId }, exec)
   assert.equal(discarded.status, 'discarded')
+  const applied = await tools.get('dreammem_dream').execute({ action: 'run' }, exec)
+  assert.equal(applied.status, 'applied')
+  const appliedDiff = await tools.get('dreammem_dream').execute({ action: 'diff', jobId: applied.jobId }, exec)
+  assert.match(appliedDiff.diff, /wiki\/testing.md/)
 
   agent.session.events = [
-    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'capture this' }] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '/remember capture this' }] } },
     { type: 'assistant/message', data: { content: [{ type: 'text', text: 'captured answer' }] } },
     { type: 'tool/result', data: { name: 'bash', content: [{ type: 'text', text: 'tool output' }] } },
   ]
   await listeners.get('agent/status')({ agent, status: 'idle' })
+  const staging = join(root, 'store', 'staging')
+  const jobsAfterFirstIdle = await readdir(staging)
   await listeners.get('agent/status')({ agent, status: 'idle' })
+  assert.equal((await readdir(staging)).length, jobsAfterFirstIdle.length)
   const transcript = await readFile(join(root, 'store', 'transcripts', 'dsh-session-one.jsonl'), 'utf8')
   assert.equal(transcript.trim().split('\n').length, 4) // one evidence event + three captured events
+  const autoRecalled = await tools.get('dreammem_recall').execute({ query: 'capture this' }, exec)
+  assert.ok(autoRecalled.results.some(result => result.kind === 'fact' && result.status === 'unverified'))
   assert.deepEqual(warnings, [])
 })

@@ -44,6 +44,7 @@ class Note:
     kind: str = "fact"
     topic: str = "general"
     status: str = "unverified"
+    salience: float = 0.5
     id: str = field(default_factory=lambda: new_id("note"))
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -62,6 +63,9 @@ class Note:
             raise ValueError(f"unsupported memory kind: {self.kind}")
         if self.status not in STATUSES:
             raise ValueError(f"unsupported memory status: {self.status}")
+        self.salience = float(self.salience)
+        if not 0.0 <= self.salience <= 1.0:
+            raise ValueError("memory salience must be between 0 and 1")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", self.id):
             raise ValueError(f"unsafe memory id: {self.id}")
         self.session_ids = sorted({str(item) for item in self.session_ids if item})
@@ -80,6 +84,7 @@ class Note:
             "kind": self.kind,
             "topic": self.topic,
             "status": self.status,
+            "salience": self.salience,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "session_ids": self.session_ids,
@@ -114,6 +119,7 @@ class Note:
             kind=str(metadata.get("kind", "fact")),
             topic=str(metadata.get("topic", "general")),
             status=str(metadata.get("status", "unverified")),
+            salience=float(metadata.get("salience", 0.5)),
             content=content.strip(),
             created_at=str(metadata.get("created_at", utc_now())),
             updated_at=str(metadata.get("updated_at", utc_now())),
@@ -143,7 +149,7 @@ class Note:
 
 @dataclass
 class Proposal:
-    """Changes proposed by a consolidator; never applied to live memory directly."""
+    """Validated changes produced by a consolidator; applied by the store policy."""
 
     upserts: list[Note] = field(default_factory=list)
     wiki: dict[str, str] = field(default_factory=dict)

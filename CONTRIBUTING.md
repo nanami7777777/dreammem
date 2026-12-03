@@ -21,8 +21,8 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 ## Non-negotiable invariants
 
-1. A dream never modifies live `memory/` before `apply`.
-2. New model-generated notes require exact transcript evidence.
+1. A dream always builds and validates a staged candidate before automatic or manual apply.
+2. New model-generated notes require exact transcript evidence and must pass the salience admission policy.
 3. Applying a stale candidate fails instead of overwriting newer writes.
 4. Rollback creates a new version; history is not deleted.
 5. Tool output cannot become a memory merely because it contains an instruction-like prefix.
@@ -38,7 +38,7 @@ DREAMMEM_TEST_COMMAND=dreammem npm test --prefix plugins/dsh
 npm pack ./plugins/dsh --dry-run
 ```
 
-Do not add an Agent-facing apply or rollback tool: those operations intentionally remain under human CLI control.
+Do not add an unrestricted Agent-facing apply or rollback tool. Automatic `run` must pass candidate validation, salience admission, revision checks, and snapshotting; rollback intentionally remains under human CLI control.
 
 ## Style
 
