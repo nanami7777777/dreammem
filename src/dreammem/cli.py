@@ -43,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--topic", default="", help="topic hint for heuristic dreaming")
     log.add_argument("--kind", choices=KINDS, default="", help="kind hint for heuristic dreaming")
     log.add_argument("--tag", action="append", default=[], help="tag hint; repeatable")
+    log.add_argument("--external-id", default="", help="idempotency key supplied by a host integration")
 
     remember = commands.add_parser("remember", help="write a durable memory note")
     remember.add_argument("content")
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     remember.add_argument("--session", default="")
     remember.add_argument("--evidence", action="append", default=[], help="session-id:event-id; repeatable")
     remember.add_argument("--tag", action="append", default=[])
+    remember.add_argument("--json", action="store_true", help="print machine-readable note metadata")
 
     recall = commands.add_parser("recall", help="search active notes and wiki pages")
     recall.add_argument("query")
@@ -104,7 +106,7 @@ def _run(args: argparse.Namespace) -> int:
         metadata = {key: value for key, value in metadata.items() if value}
         event = store.log_event(
             args.session, args.content, role=args.role, remember=args.remember,
-            tool_name=args.tool_name, metadata=metadata,
+            tool_name=args.tool_name, metadata=metadata, external_id=args.external_id,
         )
         _print_json(event)
     elif command == "remember":
@@ -112,7 +114,10 @@ def _run(args: argparse.Namespace) -> int:
             args.content, kind=args.kind, topic=args.topic, status=args.status,
             session_id=args.session, evidence=args.evidence, tags=args.tag,
         )
-        print(f"{note.id}\t{note.path}")
+        if args.json:
+            _print_json(note.to_dict())
+        else:
+            print(f"{note.id}\t{note.path}")
     elif command == "recall":
         results = store.recall(args.query, args.limit)
         if args.json:

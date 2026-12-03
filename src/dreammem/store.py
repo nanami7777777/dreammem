@@ -193,6 +193,7 @@ class Store:
         remember: bool = False,
         tool_name: str = "",
         metadata: dict | None = None,
+        external_id: str = "",
     ) -> dict:
         self._require_init()
         session_id = slugify(session_id)
@@ -203,13 +204,22 @@ class Store:
         event_metadata = dict(metadata or {})
         if remember:
             event_metadata["remember"] = True
+        if external_id:
+            event_metadata["external_id"] = external_id
         path = self.transcripts / f"{session_id}.jsonl"
         with self._lock():
             previous_hash = ""
             if path.exists():
                 lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-                if lines:
-                    previous_hash = str(json.loads(lines[-1]).get("hash", ""))
+                events = [json.loads(line) for line in lines]
+                if external_id:
+                    for existing in events:
+                        if existing.get("metadata", {}).get("external_id") == external_id:
+                            if existing.get("content") != content.strip() or existing.get("role") != role:
+                                raise ConflictError(f"external event id already exists with different content: {external_id}")
+                            return existing
+                if events:
+                    previous_hash = str(events[-1].get("hash", ""))
             event = {
                 "id": new_id("evt"),
                 "session_id": session_id,

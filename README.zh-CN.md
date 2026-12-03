@@ -4,7 +4,9 @@ DreamMem 是一个**本地优先、文件存储、可审查 Dreaming** 的 Agent
 
 本项目受 Anthropic [《The components of agent memory》](https://www.anthropic.com/research/components-of-agent-memory)启发，是独立实现，与 Anthropic 无隶属关系，也不是 Claude Code 内部代码的复刻。
 
-[English README](README.md) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+[English README](README.md) · [DSH 插件](plugins/dsh/README.md) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+
+**DeepSeek Harness 接入：** 原生 [DSH 插件](plugins/dsh/README.md)提供记忆工具、有界上下文注入、会话幂等回写和候选 Dreaming；应用与回滚仍由人工 CLI 控制。
 
 ## 核心原则
 

@@ -1,0 +1,22 @@
+# DreamMem bridge for DeepSeek Harness 0.2.x.
+# The plugin calls the local dreammem executable; no DSH storage service is required.
+- insert:
+    - id: dreammem
+      name: dreammem-dsh
+      config:
+        command: dreammem
+        commandArgs: []
+        # Empty means <session-cwd>/.dreammem. Set an absolute path for shared memory.
+        root: ""
+        autoInit: true
+        injectIndex: true
+        autoRecall: true
+        recallLimit: 3
+        recallMaxChars: 6000
+        timeoutMs: 20000
+        captureTranscripts: true
+        captureLookback: 50
+        dreamProvider: heuristic
+        dreamModel: ""
+        dreamUrl: http://127.0.0.1:11434
+        dreamCommand: ""

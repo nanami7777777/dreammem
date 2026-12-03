@@ -148,6 +148,15 @@ print(json.dumps({'upserts': [{
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].status, "confirmed")
 
+    def test_external_event_id_is_idempotent_and_conflict_safe(self) -> None:
+        first = self.store.log_event("host", "one event", external_id="host:event:1")
+        replay = self.store.log_event("host", "one event", external_id="host:event:1")
+        self.assertEqual(first["id"], replay["id"])
+        with self.assertRaises(ConflictError):
+            self.store.log_event("host", "different event", external_id="host:event:1")
+        lines = (self.root / "transcripts" / "host.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+
     def test_doctor_detects_transcript_tampering(self) -> None:
         self.store.log_event("demo", "original")
         path = self.root / "transcripts" / "demo.jsonl"

@@ -26,3 +26,24 @@ jobs:
         run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Compile sources
         run: python -m compileall -q src tests
+
+  dsh-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: plugins/dsh/package-lock.json
+      - name: Install DreamMem CLI
+        run: python -m pip install -e .
+      - name: Install DSH test dependencies
+        run: npm ci --prefix plugins/dsh
+      - name: Test DSH plugin
+        run: DREAMMEM_TEST_COMMAND=dreammem npm test --prefix plugins/dsh
+      - name: Check plugin package
+        run: npm pack ./plugins/dsh --dry-run

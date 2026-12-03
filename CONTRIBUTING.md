@@ -30,6 +30,16 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 Add tests for every bug fix. For consolidator changes, include malformed output, missing evidence, and prompt-injection cases where relevant.
 
+For the DeepSeek Harness bridge, also run:
+
+```bash
+npm ci --prefix plugins/dsh
+DREAMMEM_TEST_COMMAND=dreammem npm test --prefix plugins/dsh
+npm pack ./plugins/dsh --dry-run
+```
+
+Do not add an Agent-facing apply or rollback tool: those operations intentionally remain under human CLI control.
+
 ## Style
 
 Use standard-library Python for the core, type annotations, small modules, and human-readable Markdown storage. Avoid adding a database server, network service, or vendor SDK as a mandatory dependency.

@@ -4,7 +4,9 @@ Local-first, file-based long-term memory for agents, with **reviewable dreaming*
 
 DreamMem is an independent implementation inspired by Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory). It is not affiliated with Anthropic and is not a copy of Claude Code's internal implementation.
 
-[中文说明](README.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
+[中文说明](README.zh-CN.md) · [DSH plugin](plugins/dsh/README.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
+
+**DeepSeek Harness:** the native [DSH plugin](plugins/dsh/README.md) registers recall/remember/dream tools, injects bounded context through `agent/pre-step`, and captures sessions with idempotent host event IDs.
 
 ## Why DreamMem?
 

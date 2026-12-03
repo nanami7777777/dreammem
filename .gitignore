@@ -14,3 +14,5 @@ venv/
 .DS_Store
 .dreammem/
 .dreammem-demo/
+node_modules/
+*.tgz
