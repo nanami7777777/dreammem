@@ -34,7 +34,7 @@ existing memory notes ───┘                                      │
 ## Install and run
 
 ```bash
-git clone <your-fork-or-remote-url> dreammem
+git clone https://github.com/nanami7777777/dreammem.git
 cd dreammem
 python3 -m pip install -e .
 dreammem init
