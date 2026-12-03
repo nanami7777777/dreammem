@@ -1,0 +1,491 @@
+"""Local storage, reviewable dreaming, versions, and rollback."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import tempfile
+import time
+from typing import Iterator
+from uuid import uuid4
+
+from .index import MAX_INDEX_BYTES, MAX_INDEX_LINES, MemoryIndex, render_memory_index
+from .models import Note, Proposal, RecallResult, new_id, slugify, utc_now
+
+
+class DreamMemError(RuntimeError):
+    pass
+
+
+class ConflictError(DreamMemError):
+    pass
+
+
+class NotFoundError(DreamMemError):
+    pass
+
+
+def _json_dump(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _hash_event(event: dict) -> str:
+    encoded = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class Store:
+    def __init__(self, root: str | Path):
+        self.root = Path(root).expanduser().resolve()
+        self.memory = self.root / "memory"
+        self.notes = self.memory / "notes"
+        self.wiki = self.memory / "wiki"
+        self.transcripts = self.root / "transcripts"
+        self.versions = self.root / "versions"
+        self.staging = self.root / "staging"
+        self.config_path = self.root / "config.json"
+        self.state_path = self.root / "state.json"
+        self.database = self.root / "index.sqlite3"
+
+    @property
+    def initialized(self) -> bool:
+        return self.config_path.is_file()
+
+    def _require_init(self) -> None:
+        if not self.initialized:
+            raise DreamMemError(f"not initialized: {self.root}; run `dreammem init` first")
+
+    @contextmanager
+    def _lock(self) -> Iterator[None]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        lock_path = self.root / ".lock"
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+                    handle.write(str(os.getpid()))
+                break
+            except FileExistsError:
+                try:
+                    pid = int(lock_path.read_text(encoding="ascii").strip())
+                    os.kill(pid, 0)
+                except (ValueError, ProcessLookupError, FileNotFoundError):
+                    try:
+                        lock_path.unlink()
+                        continue
+                    except OSError:
+                        pass
+                except PermissionError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise ConflictError(f"store is locked: {lock_path}")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def init(self) -> None:
+        with self._lock():
+            if self.initialized:
+                raise ConflictError(f"already initialized: {self.root}")
+            for directory in (self.notes, self.wiki, self.transcripts, self.versions, self.staging):
+                directory.mkdir(parents=True, exist_ok=True)
+            _atomic_write(self.config_path, _json_dump({"format_version": 1, "created_at": utc_now()}))
+            _atomic_write(self.state_path, _json_dump({"revision": 0}))
+            _atomic_write(self.memory / "MEMORY.md", render_memory_index([]))
+            self._reindex()
+            self._commit("Initialize memory")
+
+    def _state(self) -> dict:
+        self._require_init()
+        return _read_json(self.state_path)
+
+    def _commit(self, message: str) -> int:
+        revision = int(self._state()["revision"]) + 1
+        version_id = f"v{revision:06d}"
+        destination = self.versions / version_id
+        shutil.copytree(self.memory, destination / "memory")
+        _atomic_write(
+            destination / "metadata.json",
+            _json_dump({"version": version_id, "revision": revision, "created_at": utc_now(), "message": message}),
+        )
+        _atomic_write(self.state_path, _json_dump({"revision": revision}))
+        return revision
+
+    def _reindex(self) -> None:
+        MemoryIndex(self.database).rebuild(self.memory)
+
+    def _notes_at(self, memory_root: Path) -> list[Note]:
+        return [Note.from_markdown(path, memory_root) for path in sorted((memory_root / "notes").rglob("*.md"))]
+
+    def list_notes(self, include_superseded: bool = True) -> list[Note]:
+        self._require_init()
+        notes = self._notes_at(self.memory)
+        return notes if include_superseded else [note for note in notes if note.status != "superseded"]
+
+    def remember(
+        self,
+        content: str,
+        *,
+        kind: str = "fact",
+        topic: str = "general",
+        status: str = "unverified",
+        session_id: str = "",
+        evidence: list[str] | None = None,
+        tags: list[str] | None = None,
+    ) -> Note:
+        self._require_init()
+        note = Note(
+            content=content,
+            kind=kind,
+            topic=topic,
+            status=status,
+            session_ids=[slugify(session_id)] if session_id else [],
+            evidence=evidence or [],
+            tags=tags or [],
+        )
+        note.path = f"notes/{note.topic}/{note.id}.md"
+        with self._lock():
+            if evidence:
+                unknown = set(evidence) - self._event_ids(self.read_transcripts())
+                if unknown:
+                    raise DreamMemError(f"unknown evidence: {sorted(unknown)}")
+            _atomic_write(self.memory / note.path, note.to_markdown())
+            _atomic_write(self.memory / "MEMORY.md", render_memory_index(self._notes_at(self.memory)))
+            self._reindex()
+            self._commit(f"Remember {note.id}")
+        return note
+
+    def log_event(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        role: str = "user",
+        remember: bool = False,
+        tool_name: str = "",
+        metadata: dict | None = None,
+    ) -> dict:
+        self._require_init()
+        session_id = slugify(session_id)
+        if not content.strip():
+            raise DreamMemError("event content cannot be empty")
+        if role not in ("user", "assistant", "tool", "system"):
+            raise DreamMemError(f"unsupported role: {role}")
+        event_metadata = dict(metadata or {})
+        if remember:
+            event_metadata["remember"] = True
+        path = self.transcripts / f"{session_id}.jsonl"
+        with self._lock():
+            previous_hash = ""
+            if path.exists():
+                lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if lines:
+                    previous_hash = str(json.loads(lines[-1]).get("hash", ""))
+            event = {
+                "id": new_id("evt"),
+                "session_id": session_id,
+                "created_at": utc_now(),
+                "role": role,
+                "content": content.strip(),
+                "tool_name": tool_name,
+                "metadata": event_metadata,
+                "prev_hash": previous_hash,
+            }
+            event["hash"] = _hash_event(event)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        return event
+
+    def read_transcripts(self, session_ids: list[str] | None = None) -> dict[str, list[dict]]:
+        self._require_init()
+        if session_ids:
+            paths = [self.transcripts / f"{slugify(session_id)}.jsonl" for session_id in session_ids]
+        else:
+            paths = sorted(self.transcripts.glob("*.jsonl"))
+        transcripts: dict[str, list[dict]] = {}
+        for path in paths:
+            if not path.is_file():
+                raise NotFoundError(f"transcript not found: {path.stem}")
+            events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            transcripts[path.stem] = events
+        return transcripts
+
+    def recall(self, query: str, limit: int = 8) -> list[RecallResult]:
+        self._require_init()
+        if limit < 1 or limit > 100:
+            raise DreamMemError("limit must be between 1 and 100")
+        index = MemoryIndex(self.database)
+        index.rebuild(self.memory)
+        return index.search(query, limit)
+
+    def _replace_memory(self, source: Path) -> None:
+        swap = self.root / f".swap-{uuid4().hex}"
+        previous = self.root / f".previous-{uuid4().hex}"
+        shutil.copytree(source, swap)
+        try:
+            os.replace(self.memory, previous)
+            os.replace(swap, self.memory)
+        except Exception:
+            if previous.exists() and not self.memory.exists():
+                os.replace(previous, self.memory)
+            raise
+        finally:
+            shutil.rmtree(swap, ignore_errors=True)
+            shutil.rmtree(previous, ignore_errors=True)
+
+    @staticmethod
+    def _safe_wiki_path(value: str) -> str:
+        path = PurePosixPath(value)
+        if path.is_absolute() or ".." in path.parts or path.suffix != ".md" or not path.name:
+            raise DreamMemError(f"unsafe wiki path: {value}")
+        return path.as_posix()
+
+    def _event_ids(self, transcripts: dict[str, list[dict]]) -> set[str]:
+        return {f"{session_id}:{event['id']}" for session_id, events in transcripts.items() for event in events}
+
+    def _apply_proposal(
+        self,
+        candidate: Path,
+        proposal: Proposal,
+        transcripts: dict[str, list[dict]],
+    ) -> None:
+        existing = {note.id: note for note in self._notes_at(candidate)}
+        valid_evidence = self._event_ids(transcripts)
+        for note in proposal.upserts:
+            old = existing.get(note.id)
+            if old:
+                note.created_at = old.created_at
+                note.path = old.path
+            else:
+                if not note.evidence:
+                    raise DreamMemError(f"new dreamed note {note.id} has no evidence")
+                note.path = f"notes/{note.topic}/{note.id}.md"
+            allowed_evidence = valid_evidence | set(old.evidence if old else [])
+            unknown = set(note.evidence) - allowed_evidence
+            if unknown:
+                raise DreamMemError(f"note {note.id} has unknown evidence: {sorted(unknown)}")
+            note.updated_at = utc_now()
+            _atomic_write(candidate / note.path, note.to_markdown())
+            existing[note.id] = note
+        for note in list(proposal.upserts):
+            for superseded_id in note.supersedes:
+                target = existing.get(superseded_id)
+                if target is None:
+                    raise DreamMemError(f"cannot supersede unknown note: {superseded_id}")
+                target.status = "superseded"
+                target.updated_at = utc_now()
+                _atomic_write(candidate / target.path, target.to_markdown())
+        for raw_path, content in proposal.wiki.items():
+            path = self._safe_wiki_path(raw_path)
+            if not content.strip():
+                raise DreamMemError(f"wiki page cannot be empty: {path}")
+            _atomic_write(candidate / "wiki" / path, content.strip() + "\n")
+        notes = self._notes_at(candidate)
+        _atomic_write(candidate / "MEMORY.md", render_memory_index(notes))
+
+    def dream(
+        self,
+        *,
+        provider: str = "heuristic",
+        session_ids: list[str] | None = None,
+        instructions: str = "",
+        model: str = "",
+        url: str = "http://127.0.0.1:11434",
+        command: str = "",
+        timeout: float = 300,
+    ) -> dict:
+        self._require_init()
+        from .consolidate import create_consolidator
+
+        notes = self.list_notes(include_superseded=True)
+        transcripts = self.read_transcripts(session_ids)
+        job_id = new_id("drm")
+        base_revision = int(self._state()["revision"])
+        job_dir = self.staging / job_id
+        candidate = job_dir / "candidate"
+        metadata = {
+            "id": job_id,
+            "status": "running",
+            "provider": provider,
+            "model": model,
+            "base_revision": base_revision,
+            "created_at": utc_now(),
+            "sessions": sorted(transcripts),
+            "instructions": instructions,
+        }
+        _atomic_write(job_dir / "job.json", _json_dump(metadata))
+        try:
+            consolidator = create_consolidator(provider, model=model, url=url, command=command, timeout=timeout)
+            proposal = consolidator.propose(notes, transcripts, instructions)
+            shutil.copytree(self.memory, candidate)
+            self._apply_proposal(candidate, proposal, transcripts)
+            _atomic_write(job_dir / "proposal.json", _json_dump(proposal.to_dict()))
+            metadata["status"] = "proposed"
+            metadata["proposed_at"] = utc_now()
+            metadata["upsert_count"] = len(proposal.upserts)
+            metadata["wiki_count"] = len(proposal.wiki)
+            _atomic_write(job_dir / "job.json", _json_dump(metadata))
+            return metadata
+        except Exception as exc:
+            metadata["status"] = "failed"
+            metadata["error"] = str(exc)
+            _atomic_write(job_dir / "job.json", _json_dump(metadata))
+            raise
+
+    def _job(self, job_id: str) -> tuple[Path, dict]:
+        if not job_id.startswith("drm_") or not job_id.replace("_", "").isalnum():
+            raise DreamMemError("invalid dream id")
+        directory = self.staging / job_id
+        path = directory / "job.json"
+        if not path.is_file():
+            raise NotFoundError(f"dream not found: {job_id}")
+        return directory, _read_json(path)
+
+    def diff(self, job_id: str) -> str:
+        directory, metadata = self._job(job_id)
+        candidate = directory / "candidate"
+        if not candidate.is_dir():
+            raise DreamMemError(f"dream has no candidate: {job_id}")
+        base = self.versions / f"v{int(metadata['base_revision']):06d}" / "memory"
+        base_files = {path.relative_to(base).as_posix(): path for path in base.rglob("*.md")}
+        candidate_files = {path.relative_to(candidate).as_posix(): path for path in candidate.rglob("*.md")}
+        chunks: list[str] = []
+        for relative in sorted(set(base_files) | set(candidate_files)):
+            before = base_files[relative].read_text(encoding="utf-8").splitlines(keepends=True) if relative in base_files else []
+            after = candidate_files[relative].read_text(encoding="utf-8").splitlines(keepends=True) if relative in candidate_files else []
+            chunks.extend(difflib.unified_diff(before, after, fromfile=f"base/{relative}", tofile=f"candidate/{relative}"))
+        return "".join(chunks) or "No memory changes.\n"
+
+    def apply(self, job_id: str) -> int:
+        directory, metadata = self._job(job_id)
+        if metadata["status"] != "proposed":
+            raise ConflictError(f"dream is not proposed: {job_id} ({metadata['status']})")
+        with self._lock():
+            current_revision = int(self._state()["revision"])
+            if current_revision != int(metadata["base_revision"]):
+                raise ConflictError(
+                    f"memory changed since dream started (base {metadata['base_revision']}, current {current_revision}); rerun dream"
+                )
+            self._replace_memory(directory / "candidate")
+            self._reindex()
+            revision = self._commit(f"Apply dream {job_id}")
+            metadata["status"] = "applied"
+            metadata["applied_at"] = utc_now()
+            metadata["applied_revision"] = revision
+            _atomic_write(directory / "job.json", _json_dump(metadata))
+            return revision
+
+    def discard(self, job_id: str) -> None:
+        directory, metadata = self._job(job_id)
+        if metadata["status"] != "proposed":
+            raise ConflictError(f"only a proposed dream can be discarded: {job_id}")
+        metadata["status"] = "discarded"
+        metadata["discarded_at"] = utc_now()
+        _atomic_write(directory / "job.json", _json_dump(metadata))
+
+    def list_versions(self) -> list[dict]:
+        self._require_init()
+        return [_read_json(path) for path in sorted(self.versions.glob("v*/metadata.json"))]
+
+    def rollback(self, version_id: str) -> int:
+        self._require_init()
+        if not version_id.startswith("v") or not version_id[1:].isdigit():
+            raise DreamMemError("invalid version id")
+        source = self.versions / version_id / "memory"
+        if not source.is_dir():
+            raise NotFoundError(f"version not found: {version_id}")
+        with self._lock():
+            self._replace_memory(source)
+            self._reindex()
+            return self._commit(f"Rollback to {version_id}")
+
+    def status(self) -> dict:
+        notes = self.list_notes(include_superseded=True)
+        index_text = (self.memory / "MEMORY.md").read_text(encoding="utf-8")
+        jobs = [_read_json(path) for path in self.staging.glob("drm_*/job.json")]
+        return {
+            "root": str(self.root),
+            "revision": self._state()["revision"],
+            "active_notes": sum(note.status != "superseded" for note in notes),
+            "superseded_notes": sum(note.status == "superseded" for note in notes),
+            "sessions": len(list(self.transcripts.glob("*.jsonl"))),
+            "proposed_dreams": sum(job["status"] == "proposed" for job in jobs),
+            "index_lines": len(index_text.splitlines()),
+            "index_bytes": len(index_text.encode("utf-8")),
+        }
+
+    def doctor(self) -> dict:
+        issues: list[str] = []
+        notes: list[Note] = []
+        for path in sorted(self.notes.rglob("*.md")):
+            try:
+                notes.append(Note.from_markdown(path, self.memory))
+            except Exception as exc:
+                issues.append(str(exc))
+        index_text = (self.memory / "MEMORY.md").read_text(encoding="utf-8")
+        if len(index_text.splitlines()) > MAX_INDEX_LINES:
+            issues.append("MEMORY.md exceeds 200 lines")
+        if len(index_text.encode("utf-8")) > MAX_INDEX_BYTES:
+            issues.append("MEMORY.md exceeds 25 KiB")
+        event_ids: set[str] = set()
+        for path in sorted(self.transcripts.glob("*.jsonl")):
+            previous_hash = ""
+            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                    if event.get("prev_hash", "") != previous_hash:
+                        issues.append(f"{path.name}:{line_number}: broken hash chain")
+                    stored_hash = event.get("hash", "")
+                    unsigned = dict(event)
+                    unsigned.pop("hash", None)
+                    if stored_hash != _hash_event(unsigned):
+                        issues.append(f"{path.name}:{line_number}: invalid event hash")
+                    previous_hash = stored_hash
+                    event_ids.add(f"{path.stem}:{event['id']}")
+                except Exception as exc:
+                    issues.append(f"{path.name}:{line_number}: {exc}")
+        for note in notes:
+            unknown = set(note.evidence) - event_ids
+            if unknown:
+                issues.append(f"{note.id}: unknown evidence {sorted(unknown)}")
+        return {
+            "ok": not issues,
+            "issues": issues,
+            "notes": len(notes),
+            "events": len(event_ids),
+            "index_lines": len(index_text.splitlines()),
+            "index_bytes": len(index_text.encode("utf-8")),
+        }
